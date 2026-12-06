@@ -8,8 +8,8 @@
 # - Presupuesto global Plan A: 7,57 GB RAM activa en VPS de 10 GB + Swap NVMe 8 GiB.
 #
 # NOTA: Manifiesto de referencia ya desplegado en Dokploy (no redesplegar aquí).
-#       El Gateway Nginx (X-Origin-Secret) y el conector Cloudflare Tunnel se
-#       incorporan en la subtarea TTTRUCKS-48 sobre esta misma red osrm-net.
+#       Incluye los 7 contenedores OSRM MLD (TTTRUCKS-47) junto al Gateway Nginx
+#       con validación X-Origin-Secret y el conector Cloudflare Tunnel (TTTRUCKS-48).
 # ==============================================================================
 
 services:
@@ -117,6 +117,39 @@ services:
       resources:
         limits:
           memory: 200M
+
+  # Gateway Nginx interno (TTTRUCKS-48: Validador X-Origin-Secret y Enrutador)
+  osrm-gateway:
+    image: nginx:alpine
+    container_name: osrm-gateway
+    restart: always
+    environment:
+      - ORIGIN_SECRET=${INTERNAL_ORIGIN_SECRET:?Debe definir INTERNAL_ORIGIN_SECRET}
+    volumes:
+      - /opt/osrm/nginx/templates:/etc/nginx/templates:ro
+    networks:
+      - osrm-net
+    depends_on:
+      - osrm-europe
+      - osrm-north-america
+      - osrm-asia
+      - osrm-south-america
+      - osrm-africa
+      - osrm-oceania
+      - osrm-central-america
+
+  # Conector saliente Cloudflare Zero Trust Tunnel (TTTRUCKS-48: Cero puertos públicos)
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: osrm-cloudflared
+    restart: always
+    command: tunnel --no-autoupdate run
+    environment:
+      - TUNNEL_TOKEN=${TUNNEL_TOKEN:?Debe definir TUNNEL_TOKEN}
+    networks:
+      - osrm-net
+    depends_on:
+      - osrm-gateway
 
 networks:
   osrm-net:

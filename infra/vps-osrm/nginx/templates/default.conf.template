@@ -1,0 +1,157 @@
+# ==============================================================================
+# TTTRUCKS-48 (Subtarea 2 de TTTRUCKS-46)
+# Plantilla Nginx Gateway interno (/etc/nginx/templates/default.conf.template)
+#
+# - Valida obligatoriamente la cabecera X-Origin-Secret en todas las rutas OSRM.
+# - Rechaza en ~0,05 ms con 403 Forbidden cualquier petición directa (Anti-Bypass).
+# - Mantiene /healthz abierto únicamente para sondas de salud del túnel interno.
+# - Usa keepalive 32 hacia los 7 contenedores OSRM MLD en la red privada osrm-net.
+# ==============================================================================
+
+upstream osrm_europe {
+    server osrm-europe:5000;
+    keepalive 32;
+}
+
+upstream osrm_na {
+    server osrm-north-america:5000;
+    keepalive 32;
+}
+
+upstream osrm_asia {
+    server osrm-asia:5000;
+    keepalive 32;
+}
+
+upstream osrm_sa {
+    server osrm-south-america:5000;
+    keepalive 32;
+}
+
+upstream osrm_af {
+    server osrm-africa:5000;
+    keepalive 32;
+}
+
+upstream osrm_oc {
+    server osrm-oceania:5000;
+    keepalive 32;
+}
+
+upstream osrm_ca {
+    server osrm-central-america:5000;
+    keepalive 32;
+}
+
+server {
+    listen 80;
+    server_name localhost;
+
+    # Sonda de disponibilidad interna para Cloudflare Tunnel / monitorización
+    location = /healthz {
+        access_log off;
+        add_header Content-Type text/plain;
+        return 200 'OK';
+    }
+
+    # Denegación por defecto ante cualquier ruta no autorizada
+    location / {
+        default_type application/json;
+        return 403 '{"error": "Forbidden - Acceso solo permitido a traves del API Gateway de Cloudflare"}\n';
+    }
+
+    # Europa / España (Plan A)
+    location /europe/ {
+        if ($http_x_origin_secret != "${ORIGIN_SECRET}") {
+            return 403 '{"error": "Forbidden - Cabecera X-Origin-Secret invalida o ausente"}\n';
+        }
+        rewrite ^/europe/(.*)$ /$1 break;
+        proxy_pass http://osrm_europe;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+    }
+
+    # Norteamérica (Plan A)
+    location /na/ {
+        if ($http_x_origin_secret != "${ORIGIN_SECRET}") {
+            return 403 '{"error": "Forbidden - Cabecera X-Origin-Secret invalida o ausente"}\n';
+        }
+        rewrite ^/na/(.*)$ /$1 break;
+        proxy_pass http://osrm_na;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+    }
+
+    # Asia (Plan A)
+    location /asia/ {
+        if ($http_x_origin_secret != "${ORIGIN_SECRET}") {
+            return 403 '{"error": "Forbidden - Cabecera X-Origin-Secret invalida o ausente"}\n';
+        }
+        rewrite ^/asia/(.*)$ /$1 break;
+        proxy_pass http://osrm_asia;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+    }
+
+    # Sudamérica (Plan A)
+    location /sa/ {
+        if ($http_x_origin_secret != "${ORIGIN_SECRET}") {
+            return 403 '{"error": "Forbidden - Cabecera X-Origin-Secret invalida o ausente"}\n';
+        }
+        rewrite ^/sa/(.*)$ /$1 break;
+        proxy_pass http://osrm_sa;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+    }
+
+    # África (Plan A)
+    location /af/ {
+        if ($http_x_origin_secret != "${ORIGIN_SECRET}") {
+            return 403 '{"error": "Forbidden - Cabecera X-Origin-Secret invalida o ausente"}\n';
+        }
+        rewrite ^/af/(.*)$ /$1 break;
+        proxy_pass http://osrm_af;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+    }
+
+    # Oceanía (Plan A)
+    location /oc/ {
+        if ($http_x_origin_secret != "${ORIGIN_SECRET}") {
+            return 403 '{"error": "Forbidden - Cabecera X-Origin-Secret invalida o ausente"}\n';
+        }
+        rewrite ^/oc/(.*)$ /$1 break;
+        proxy_pass http://osrm_oc;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+    }
+
+    # Centroamérica (Plan A)
+    location /ca/ {
+        if ($http_x_origin_secret != "${ORIGIN_SECRET}") {
+            return 403 '{"error": "Forbidden - Cabecera X-Origin-Secret invalida o ausente"}\n';
+        }
+        rewrite ^/ca/(.*)$ /$1 break;
+        proxy_pass http://osrm_ca;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+    }
+
+    # Ruta por defecto para consultas directas /route/v1/... (Europa/España)
+    location /route/v1/ {
+        if ($http_x_origin_secret != "${ORIGIN_SECRET}") {
+            return 403 '{"error": "Forbidden - Cabecera X-Origin-Secret invalida o ausente"}\n';
+        }
+        proxy_pass http://osrm_europe;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+    }
+}

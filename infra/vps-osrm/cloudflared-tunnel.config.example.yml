@@ -1,0 +1,22 @@
+# ==============================================================================
+# TTTRUCKS-48 (Subtarea 2 de TTTRUCKS-46)
+# Referencia declarativa de reglas Ingress para Cloudflare Zero Trust Tunnel
+#
+# El contenedor `osrm-cloudflared` establece 4 conexiones salientes QUIC/WireGuard
+# hacia Cloudflare Edge sin abrir los puertos 80 ni 443 en el firewall del VPS.
+# El tráfico entrante autorizado se enruta internamente hacia `http://osrm-gateway:80`
+# mediante el DNS privado de la red Docker `osrm-net`.
+# ==============================================================================
+
+tunnel: "<CLOUDFLARE_TUNNEL_ID>"
+protocol: quic
+no-autoupdate: true
+
+ingress:
+  - hostname: "routes.example.com"
+    service: "http://osrm-gateway:80"
+    originRequest:
+      noTLSVerify: false
+      connectTimeout: 5s
+      keepAliveConnections: 32
+  - service: http_status:404
