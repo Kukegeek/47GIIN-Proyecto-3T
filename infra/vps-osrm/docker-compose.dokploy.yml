@@ -1,0 +1,124 @@
+# ==============================================================================
+# TTTRUCKS-47 (Subtarea 1 de TTTRUCKS-46)
+# Manifiesto Docker Compose para Dokploy — Clúster OSRM MLD Plan A en RAM
+#
+# - Carga de grafos .osrm en solo lectura (:ro) mediante mmap compartido en RAM.
+# - Algoritmo Multi-Level Dijkstra (MLD) con 2 hilos de atención HTTP por motor.
+# - Cero puertos públicos expuestos al host (red bridge privada osrm-net).
+# - Presupuesto global Plan A: 7,57 GB RAM activa en VPS de 10 GB + Swap NVMe 8 GiB.
+#
+# NOTA: Manifiesto de referencia ya desplegado en Dokploy (no redesplegar aquí).
+#       El Gateway Nginx (X-Origin-Secret) y el conector Cloudflare Tunnel se
+#       incorporan en la subtarea TTTRUCKS-48 sobre esta misma red osrm-net.
+# ==============================================================================
+
+services:
+  # 1. Europa / España (Plan A: motorway..secondary · 2,56 GiB activos en RAM)
+  osrm-europe:
+    image: osrm/osrm-backend:latest
+    container_name: osrm-europe
+    restart: always
+    command: osrm-routed --algorithm mld --threads 2 /data/osrm_a/europe_a.osrm
+    volumes:
+      - /opt/osrm/data:/data:ro
+    networks:
+      - osrm-net
+    deploy:
+      resources:
+        limits:
+          memory: 3200M
+
+  # 2. Norteamérica (Plan A · 1,71 GiB activos en RAM)
+  osrm-north-america:
+    image: osrm/osrm-backend:latest
+    container_name: osrm-north-america
+    restart: always
+    command: osrm-routed --algorithm mld --threads 2 /data/na/na.osrm
+    volumes:
+      - /opt/osrm/data:/data:ro
+    networks:
+      - osrm-net
+    deploy:
+      resources:
+        limits:
+          memory: 1800M
+
+  # 3. Asia (Plan A · 2,73 GiB activos en RAM)
+  osrm-asia:
+    image: osrm/osrm-backend:latest
+    container_name: osrm-asia
+    restart: always
+    command: osrm-routed --algorithm mld --threads 2 /data/asia/asia.osrm
+    volumes:
+      - /opt/osrm/data:/data:ro
+    networks:
+      - osrm-net
+    deploy:
+      resources:
+        limits:
+          memory: 2800M
+
+  # 4. Sudamérica (Plan A · 427,1 MiB activos en RAM)
+  osrm-south-america:
+    image: osrm/osrm-backend:latest
+    container_name: osrm-south-america
+    restart: always
+    command: osrm-routed --algorithm mld --threads 2 /data/sa/sa.osrm
+    volumes:
+      - /opt/osrm/data:/data:ro
+    networks:
+      - osrm-net
+    deploy:
+      resources:
+        limits:
+          memory: 700M
+
+  # 5. África (Plan A · 35,0 MiB activos en RAM)
+  osrm-africa:
+    image: osrm/osrm-backend:latest
+    container_name: osrm-africa
+    restart: always
+    command: osrm-routed --algorithm mld --threads 2 /data/af/af.osrm
+    volumes:
+      - /opt/osrm/data:/data:ro
+    networks:
+      - osrm-net
+    deploy:
+      resources:
+        limits:
+          memory: 650M
+
+  # 6. Oceanía (Plan A · 32,9 MiB activos en RAM)
+  osrm-oceania:
+    image: osrm/osrm-backend:latest
+    container_name: osrm-oceania
+    restart: always
+    command: osrm-routed --algorithm mld --threads 2 /data/oc/oc.osrm
+    volumes:
+      - /opt/osrm/data:/data:ro
+    networks:
+      - osrm-net
+    deploy:
+      resources:
+        limits:
+          memory: 300M
+
+  # 7. Centroamérica (Plan A · 21,5 MiB activos en RAM)
+  osrm-central-america:
+    image: osrm/osrm-backend:latest
+    container_name: osrm-central-america
+    restart: always
+    command: osrm-routed --algorithm mld --threads 2 /data/ca/ca.osrm
+    volumes:
+      - /opt/osrm/data:/data:ro
+    networks:
+      - osrm-net
+    deploy:
+      resources:
+        limits:
+          memory: 200M
+
+networks:
+  osrm-net:
+    name: osrm-net
+    driver: bridge
