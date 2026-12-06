@@ -9,7 +9,8 @@
     "test:vitest": "vitest run",
     "demo:rutas-es": "node scripts/benchmark-10000-rutas-es.js",
     "demo:rutas-es-10m": "node scripts/benchmark-10M-rutas-es.js",
-    "healthcheck:osrm": "node scripts/healthcheck-osrm.js"
+    "healthcheck:osrm": "node scripts/healthcheck-osrm.js",
+    "benchmark:vps-osrm": "node scripts/benchmark-vps-osrm.js"
   },
   "devDependencies": {
     "vitest": "^2.1.8"
