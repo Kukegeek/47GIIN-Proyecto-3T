@@ -149,6 +149,7 @@ CREATE TABLE IF NOT EXISTS ruta (
     fecha_salida TEXT NOT NULL,
     fecha_llegada_estimada TEXT,
     estado TEXT NOT NULL DEFAULT 'PLANIFICADA',
+    observaciones TEXT,
     activo INTEGER NOT NULL DEFAULT 1,
     creado_en TEXT NOT NULL DEFAULT (datetime('now')),
     FOREIGN KEY (id_usuario) REFERENCES usuario(id_usuario) ON DELETE RESTRICT,
