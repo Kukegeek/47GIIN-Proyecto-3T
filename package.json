@@ -5,6 +5,7 @@
   "description": "Tick Tock Trucks (3T) - Plataforma de transporte y tacógrafo Local-First",
   "type": "module",
   "scripts": {
+    "start": "node scripts/serve-app.js",
     "test": "node --test tests/**/*.test.js",
     "test:vitest": "vitest run",
     "demo:rutas-es": "node scripts/benchmark-10000-rutas-es.js",

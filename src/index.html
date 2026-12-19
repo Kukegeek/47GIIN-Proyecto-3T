@@ -1,21 +1,114 @@
 <!DOCTYPE html>
 <html lang="es">
 <head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Tick Tock Trucks (3T) - Gestión de Flota y Rutas</title>
-  <link rel="stylesheet" href="styles.css">
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Tick Tock Trucks (3T) — Plataforma de Gestión de Transporte</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <link rel="stylesheet" href="/src/styles.css?v=3" />
 </head>
 <body>
-  <div id="app">
-    <header class="app-header">
+  <!-- PANTALLA DE ACCESO -->
+  <section id="login-screen" class="login-shell">
+    <div class="login-hero">
+      <span class="brand-kicker">Plataforma Logística Integral</span>
       <h1>Tick Tock Trucks (3T)</h1>
-      <span class="badge">Local-First</span>
+      <p class="lead">
+        Control integral de flotas de transporte pesado, planificación vial sobre mapa interactivo, meteorología en corredor y gestión normativa de tacógrafo europeo.
+      </p>
+      <div class="scope-grid">
+        <div class="scope-box">
+          <strong>Seguridad y Auditoría</strong>
+          <span>Acceso verificado, gestión de empresa, conductores, roles y registro completo de actividad.</span>
+        </div>
+        <div class="scope-box">
+          <strong>Rutas, Mapa y Flota</strong>
+          <span>Trazado vial real por carretera, parque de tractoras, remolques y control de vencimientos.</span>
+        </div>
+        <div class="scope-box">
+          <strong>Clima, Tacógrafo y Taller</strong>
+          <span>Alertas meteorológicas cada 2 h en ruta, paradas CE 561/2006 (4,5 h) y mantenimiento preventivo.</span>
+        </div>
+      </div>
+      <div id="boot-status" class="alert" style="margin-top:18px;">
+        Iniciando servicios de la plataforma...
+      </div>
+    </div>
+
+    <div class="login-card">
+      <h2>Iniciar sesión</h2>
+      <p class="sub">Introduce tus credenciales corporativas para acceder a la plataforma.</p>
+
+      <form id="login-form" novalidate>
+        <div class="field">
+          <label for="login-email">Correo electrónico</label>
+          <input id="login-email" type="email" placeholder="usuario@empresa.es" autocomplete="username" />
+          <span id="login-email-hint" class="field-hint info">Introduce tu correo corporativo registrado.</span>
+        </div>
+
+        <div class="field">
+          <label for="login-password">Contraseña</label>
+          <input id="login-password" type="password" placeholder="••••••••••••" autocomplete="current-password" />
+          <span id="login-password-hint" class="field-hint info">Mín. 8 caracteres: mayúscula, minúscula, número y carácter especial.</span>
+        </div>
+
+        <div id="login-feedback"></div>
+
+        <div class="btn-row">
+          <button type="submit" class="btn primary" id="btn-login-submit" style="flex:1;">Acceder</button>
+        </div>
+      </form>
+    </div>
+  </section>
+
+  <!-- SHELL PRINCIPAL AUTENTICADO (MENÚ HORIZONTAL SUPERIOR) -->
+  <div id="app-shell" class="app-shell-top hidden">
+    <header class="top-navbar">
+      <div class="top-brand">
+        <span class="brand-dot">3T</span>
+        <div>
+          <strong>Tick Tock Trucks</strong>
+          <small id="side-org-name">Gestión de Transporte</small>
+        </div>
+      </div>
+
+      <nav class="top-nav-links" id="nav-list"></nav>
+
+      <div class="top-user-area">
+        <span class="ip-pill" id="ip-status-pill" title="IP pública de la sesión actual">IP: ...</span>
+        <span class="db-pill" id="db-status-pill">Activo</span>
+        <div class="top-user-chip">
+          <strong id="user-name-lbl">—</strong>
+          <small id="user-role-lbl">—</small>
+        </div>
+        <span id="user-email-lbl" class="hidden"></span>
+        <button type="button" class="btn sm danger" id="btn-logout">Cerrar sesión</button>
+      </div>
     </header>
-    <main id="main-content">
-      <p>Inicializando entorno y arquitectura base...</p>
-    </main>
+
+    <main class="view-container-full" id="view-container"></main>
   </div>
-  <script type="module" src="app.js"></script>
+
+  <!-- Evitar parpadeo de pantalla de login al pulsar F5 cuando existe sesión guardada -->
+  <script>
+    (function () {
+      try {
+        var raw = localStorage.getItem('tt_3t_sesion_activa_v1') || sessionStorage.getItem('tt_3t_sesion_activa_v1');
+        if (raw) {
+          var s = JSON.parse(raw);
+          if (s && s.id_usuario) {
+            document.getElementById('login-screen').classList.add('hidden');
+            document.getElementById('app-shell').classList.remove('hidden');
+            var vc = document.getElementById('view-container');
+            if (vc) vc.innerHTML = '<div class="alert" style="max-width:420px;margin:24px auto;text-align:center;">Restaurando sesión...</div>';
+          }
+        }
+      } catch (e) {}
+    })();
+  </script>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script src="https://unpkg.com/protomaps-leaflet@5.0.0/dist/protomaps-leaflet.js"></script>
+  <script type="module" src="/src/app.js?v=7"></script>
 </body>
 </html>
