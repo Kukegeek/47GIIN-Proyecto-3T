@@ -2,6 +2,7 @@
 // Soporta alta con hash SHA-256 + salt, consulta, edición y baja lógica (activo = 0).
 
 import { generarSalt, hashearPassword } from './crypto.js';
+import { validarEmailEstricto, validarDniNieCif, validarPasswordSegura } from '../validacion/validadores-espanoles.js';
 
 export const ROLES_VALIDOS = Object.freeze(['ROL_ADMIN', 'ROL_CONDUCTOR']);
 
@@ -39,8 +40,9 @@ async function ejecutarDB(db, sql) {
 /**
  * CRUD 11: CREATE - Da de alta un usuario con hash SHA-256 + salt y rol
  */
-export async function crearUsuario(db, datos) {
-  const { username, password, nombre, apellidos = null, email = null, rol = 'ROL_CONDUCTOR' } = datos || {};
+export async function crearUsuario(db, datos, opciones = {}) {
+  const { username, password, nombre, apellidos = null, email = null, rol = 'ROL_CONDUCTOR', dni = null } = datos || {};
+  const { validacionEstricta = false } = opciones || {};
 
   if (!username || typeof username !== 'string' || !username.trim()) {
     throw new Error('El nombre de usuario (username) es obligatorio.');
@@ -50,6 +52,32 @@ export async function crearUsuario(db, datos) {
   }
   if (!nombre || typeof nombre !== 'string' || !nombre.trim()) {
     throw new Error('El nombre del usuario es obligatorio.');
+  }
+
+  let emailNorm = email ? email.trim() : null;
+  if (validacionEstricta) {
+    const resPass = validarPasswordSegura(password);
+    if (!resPass.valido) {
+      throw new Error(resPass.error);
+    }
+
+    const resEmail = validarEmailEstricto(email);
+    if (!resEmail.valido) {
+      throw new Error(resEmail.error);
+    }
+    emailNorm = resEmail.normalizado;
+
+    const dupEmail = await consultarDB(db, 'SELECT id_usuario FROM usuario WHERE LOWER(email) = LOWER(?);', [emailNorm]);
+    if (dupEmail && dupEmail.length > 0) {
+      throw new Error(`El correo electrónico "${emailNorm}" ya está registrado en la base de datos.`);
+    }
+
+    if (dni != null && String(dni).trim() !== '') {
+      const resDni = validarDniNieCif(dni, { tiposPermitidos: ['DNI', 'NIE'] });
+      if (!resDni.valido) {
+        throw new Error(resDni.error);
+      }
+    }
   }
 
   const rolNormalizado = (rol || '').toUpperCase();
@@ -75,7 +103,7 @@ export async function crearUsuario(db, datos) {
       ${esc(salt)},
       ${esc(nombre.trim())},
       ${esc(apellidos?.trim())},
-      ${esc(email?.trim())},
+      ${esc(emailNorm)},
       ${esc(rolNormalizado)},
       1,
       datetime('now')
@@ -109,6 +137,19 @@ export async function obtenerUsuarioPorUsername(db, username) {
     db,
     'SELECT id_usuario, username, password_hash, salt, nombre, apellidos, email, rol, activo, ultimo_login, creado_en FROM usuario WHERE username = ?;',
     [username]
+  );
+  return filas[0] || null;
+}
+
+/**
+ * CRUD 11: READ - Obtiene un usuario por correo electrónico (insensible a mayúsculas, incluye salt y hash)
+ */
+export async function obtenerUsuarioPorEmail(db, email) {
+  if (!email || typeof email !== 'string') return null;
+  const filas = await consultarDB(
+    db,
+    'SELECT id_usuario, username, password_hash, salt, nombre, apellidos, email, rol, activo, ultimo_login, creado_en FROM usuario WHERE LOWER(email) = LOWER(?);',
+    [email.trim()]
   );
   return filas[0] || null;
 }

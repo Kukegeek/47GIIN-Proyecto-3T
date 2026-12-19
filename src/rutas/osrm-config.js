@@ -239,3 +239,82 @@ export function construirUrlRutaOsrm({
 
   return `${baseNormalizada}${prefijo}/route/v1/driving/${coordenadas}?${params.toString()}`;
 }
+
+
+/**
+ * Ajusta la duración de una ruta OSRM (perfil turismo) al perfil real de camión pesado (> 3,5 t / 40 t)
+ * utilizando las anotaciones segmento a segmento (`annotations.distance` y `annotations.duration`):
+ * - Autovías/autopistas (> 90 km/h): tope comercial de camión 85 km/h (alineado con TortuosityEngine)
+ * - Nacionales rápidas (75–90 km/h): perfil pesado (<= 80 km/h)
+ * - Puertos, curvas y tramos urbanos (<= 75 km/h): conserva la velocidad reducida real del tramo (factor 0.94)
+ *
+ * @param {object} rutaOsrm - Objeto `routes[0]` devuelto por OSRM
+ * @returns {{ duracionSegundos: number, velocidadMediaKmh: number, legsDuracionSeg: number[], modo: string }}
+ */
+export function ajustarDuracionCamionOsrm(rutaOsrm) {
+  const distTotalM = Number(rutaOsrm?.distance || 0);
+  const durBaseSeg = Number(rutaOsrm?.duration || 0);
+  const legs = Array.isArray(rutaOsrm?.legs) ? rutaOsrm.legs : [];
+
+  let tieneAnotaciones = false;
+  let durTotalAjustada = 0;
+  const legsDuracionSeg = [];
+
+  for (const leg of legs) {
+    const dists = leg?.annotation?.distance;
+    const durs = leg?.annotation?.duration;
+    if (Array.isArray(dists) && Array.isArray(durs) && dists.length > 0 && dists.length === durs.length) {
+      tieneAnotaciones = true;
+      let durLeg = 0;
+      for (let i = 0; i < dists.length; i++) {
+        const dM = Number(dists[i] || 0);
+        const tS = Number(durs[i] || 0);
+        if (dM <= 0) {
+          durLeg += Math.max(0, tS);
+          continue;
+        }
+        if (tS <= 0) {
+          durLeg += dM / (85 / 3.6);
+          continue;
+        }
+        const vOsrmKmh = (dM / tS) * 3.6;
+        let vCamionKmh;
+        if (vOsrmKmh > 90) {
+          vCamionKmh = 85;
+        } else if (vOsrmKmh > 75) {
+          vCamionKmh = Math.min(80, vOsrmKmh * 0.9);
+        } else {
+          vCamionKmh = Math.max(10, vOsrmKmh * 0.94);
+        }
+        durLeg += dM / (vCamionKmh / 3.6);
+      }
+      const legRed = Math.round(durLeg);
+      legsDuracionSeg.push(legRed);
+      durTotalAjustada += legRed;
+    } else {
+      const legDistM = Number(leg?.distance || 0);
+      const legDurS = Number(leg?.duration || 0);
+      const legMinCamion = legDistM > 0 ? legDistM / (83 / 3.6) : legDurS;
+      const legRed = Math.round(Math.max(legDurS, legMinCamion));
+      legsDuracionSeg.push(legRed);
+      durTotalAjustada += legRed;
+    }
+  }
+
+  if (durTotalAjustada <= 0) {
+    const minCamion = distTotalM > 0 ? distTotalM / (83 / 3.6) : durBaseSeg;
+    durTotalAjustada = Math.round(Math.max(durBaseSeg, minCamion));
+  }
+
+  const velocidadMediaKmh =
+    durTotalAjustada > 0 && distTotalM > 0
+      ? Number(((distTotalM / 1000) / (durTotalAjustada / 3600)).toFixed(1))
+      : 0;
+
+  return {
+    duracionSegundos: Math.round(durTotalAjustada),
+    velocidadMediaKmh,
+    legsDuracionSeg,
+    modo: tieneAnotaciones ? 'SEGMENTO_A_SEGMENTO_CAMION' : 'TOPE_GLOBAL_CAMION',
+  };
+}

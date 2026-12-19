@@ -14,6 +14,7 @@
 import { ForbiddenError, UnauthorizedError } from '../auth/guardias.js';
 import { tienePermiso } from '../auth/permisos.js';
 import { InterceptorAuditoria } from '../audit/interceptor.js';
+import { validarMatriculaEuropeaES } from '../validacion/validadores-espanoles.js';
 
 /** Bandera de aislamiento y trazabilidad de la subtarea técnica TTTRUCKS-61 */
 export const FEATURE_FLAG_TTTRUCKS_61 = Object.freeze({
@@ -48,9 +49,19 @@ export function verificarFlagRemolqueCrud(flags = {}) {
   return true;
 }
 
-export function normalizarMatriculaRemolque(matricula) {
+export function normalizarMatriculaRemolque(matricula, opciones = {}) {
   if (typeof matricula !== 'string' || !matricula.trim()) {
     throw new Error('La matrícula del semirremolque es obligatoria.');
+  }
+  if (opciones && opciones.validacionEstricta) {
+    const res = validarMatriculaEuropeaES(matricula, {
+      tipo: 'REMOLQUE',
+      serieMaxima: opciones.serieMaxima,
+    });
+    if (!res.valido) {
+      throw new RangeError(res.error);
+    }
+    return res.normalizado;
   }
   const norm = matricula.trim().toUpperCase().replace(/\s+/g, '-');
   if (!/^[A-Z0-9-]{4,14}$/.test(norm)) {
@@ -120,7 +131,7 @@ export async function crearRemolque(db, datos, opciones = {}) {
     id_vehiculo = null,
   } = datos || {};
 
-  const matNorm = normalizarMatriculaRemolque(matricula);
+  const matNorm = normalizarMatriculaRemolque(matricula, opciones);
   const tipoNorm = validarTipoCaja(tipo_caja);
 
   const ejes = Math.trunc(Number(num_ejes));
@@ -186,7 +197,7 @@ export async function obtenerRemolquePorId(db, id_remolque, opciones = {}) {
 export async function obtenerRemolquePorMatricula(db, matricula, opciones = {}) {
   verificarFlagRemolqueCrud(opciones.flags);
   if (!matricula) return null;
-  const matNorm = normalizarMatriculaRemolque(matricula);
+  const matNorm = normalizarMatriculaRemolque(matricula, opciones);
 
   const filas = await consultarDB(
     db,

@@ -14,6 +14,7 @@
 import { ForbiddenError, UnauthorizedError } from '../auth/guardias.js';
 import { tienePermiso } from '../auth/permisos.js';
 import { InterceptorAuditoria } from '../audit/interceptor.js';
+import { validarMatriculaEuropeaES } from '../validacion/validadores-espanoles.js';
 
 /** Bandera de aislamiento y trazabilidad de la subtarea técnica TTTRUCKS-60 */
 export const FEATURE_FLAG_TTTRUCKS_60 = Object.freeze({
@@ -26,7 +27,15 @@ export const FEATURE_FLAG_TTTRUCKS_60 = Object.freeze({
 });
 
 /** Estados operativos permitidos para una cabeza tractora */
-export const ESTADOS_VEHICULO = Object.freeze(['ACTIVO', 'TALLER', 'INACTIVO']);
+export const ESTADOS_VEHICULO = Object.freeze([
+  'ACTIVO',
+  'TALLER',
+  'INACTIVO',
+  'EN_TALLER',
+  'EN_REVISION',
+  'DOC_PENDIENTE',
+  'OCUPADO',
+]);
 
 /**
  * Verifica que el feature flag de la subtarea TTTRUCKS-60 esté activo.
@@ -51,9 +60,19 @@ export function verificarFlagVehiculoCrud(flags = {}) {
  * @param {string} matricula
  * @returns {string}
  */
-export function normalizarMatriculaVehiculo(matricula) {
+export function normalizarMatriculaVehiculo(matricula, opciones = {}) {
   if (typeof matricula !== 'string' || !matricula.trim()) {
     throw new Error('La matrícula del vehículo es obligatoria.');
+  }
+  if (opciones && opciones.validacionEstricta) {
+    const res = validarMatriculaEuropeaES(matricula, {
+      tipo: 'TRACTORA',
+      serieMaxima: opciones.serieMaxima,
+    });
+    if (!res.valido) {
+      throw new RangeError(res.error);
+    }
+    return res.normalizado;
   }
   const norm = matricula.trim().toUpperCase().replace(/\s+/g, '-');
   if (!/^[A-Z0-9-]{4,14}$/.test(norm)) {
@@ -119,7 +138,7 @@ export async function crearVehiculo(db, datos, opciones = {}) {
     estado = 'ACTIVO',
   } = datos || {};
 
-  const matriculaNorm = normalizarMatriculaVehiculo(matricula);
+  const matriculaNorm = normalizarMatriculaVehiculo(matricula, opciones);
 
   if (!marca || typeof marca !== 'string' || !marca.trim()) {
     throw new Error('La marca del vehículo es obligatoria.');

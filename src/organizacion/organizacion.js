@@ -4,6 +4,7 @@
 import { ForbiddenError, UnauthorizedError } from '../auth/guardias.js';
 import { InterceptorAuditoria } from '../audit/interceptor.js';
 import { validarLogotipo } from './personalizacion.js';
+import { validarDniNieCif, validarEmailEstricto } from '../validacion/validadores-espanoles.js';
 
 // Helper para escapar comillas simples en sentencias SQLite
 function esc(val) {
@@ -55,7 +56,7 @@ async function ejecutarDB(db, sql) {
  * @param {object} datos - Datos corporativos y fiscales
  * @returns {Promise<object>} Registro creado
  */
-export async function crearOrganizacion(db, datos) {
+export async function crearOrganizacion(db, datos, opciones = {}) {
   const {
     cif,
     razon_social,
@@ -67,13 +68,26 @@ export async function crearOrganizacion(db, datos) {
     email = null,
     logo_url = null
   } = datos || {};
+  const { validacionEstricta = false } = opciones || {};
 
   if (!cif || typeof cif !== 'string' || !cif.trim()) {
     throw new Error('El CIF/NIF es obligatorio.');
   }
 
-  const cifNorm = cif.trim().toUpperCase();
-  if (!validarCIF(cifNorm)) {
+  let cifNorm = cif.trim().toUpperCase();
+  if (validacionEstricta) {
+    const resFiscal = validarDniNieCif(cifNorm, { tiposPermitidos: ['CIF', 'DNI', 'NIE'] });
+    if (!resFiscal.valido) {
+      throw new Error(resFiscal.error);
+    }
+    cifNorm = resFiscal.normalizado;
+    if (email != null && String(email).trim() !== '') {
+      const resEmail = validarEmailEstricto(email);
+      if (!resEmail.valido) {
+        throw new Error(resEmail.error);
+      }
+    }
+  } else if (!validarCIF(cifNorm)) {
     throw new Error(`El formato del CIF/NIF "${cif}" no es válido.`);
   }
 
@@ -189,7 +203,8 @@ export async function listarOrganizaciones(db, { soloActivas = false } = {}) {
 /**
  * CRUD 14: UPDATE - Actualización fiscal y corporativa de la organización
  */
-export async function actualizarOrganizacion(db, id_organizacion, cambios = {}) {
+export async function actualizarOrganizacion(db, id_organizacion, cambios = {}, opciones = {}) {
+  const { validacionEstricta = false } = opciones || {};
   const orgActual = await obtenerOrganizacionPorId(db, id_organizacion);
   if (!orgActual) {
     throw new Error(`Organización con ID ${id_organizacion} no encontrada.`);
@@ -198,8 +213,14 @@ export async function actualizarOrganizacion(db, id_organizacion, cambios = {}) 
   const setClauses = [];
 
   if (cambios.cif !== undefined) {
-    const cifNorm = (cambios.cif || '').trim().toUpperCase();
-    if (!validarCIF(cifNorm)) {
+    let cifNorm = (cambios.cif || '').trim().toUpperCase();
+    if (validacionEstricta) {
+      const resFiscal = validarDniNieCif(cifNorm, { tiposPermitidos: ['CIF', 'DNI', 'NIE'] });
+      if (!resFiscal.valido) {
+        throw new Error(resFiscal.error);
+      }
+      cifNorm = resFiscal.normalizado;
+    } else if (!validarCIF(cifNorm)) {
       throw new Error(`El formato del CIF/NIF "${cambios.cif}" no es válido.`);
     }
     if (cifNorm !== orgActual.cif) {
@@ -213,6 +234,13 @@ export async function actualizarOrganizacion(db, id_organizacion, cambios = {}) 
       }
     }
     setClauses.push(`cif = ${esc(cifNorm)}`);
+  }
+
+  if (validacionEstricta && cambios.email !== undefined && cambios.email !== null && String(cambios.email).trim() !== '') {
+    const resEmail = validarEmailEstricto(cambios.email);
+    if (!resEmail.valido) {
+      throw new Error(resEmail.error);
+    }
   }
 
   if (cambios.razon_social !== undefined) {
@@ -301,9 +329,9 @@ export function verificarAdminOrganizacion(sesion) {
 /**
  * CRUD 14: CREATE con trazabilidad en log_auditoria y guardia exclusiva de ROL_ADMIN (TTTRUCKS-37)
  */
-export async function crearOrganizacionAuditada(db, sesion, datos) {
+export async function crearOrganizacionAuditada(db, sesion, datos, opciones = {}) {
   verificarAdminOrganizacion(sesion);
-  const nuevaOrg = await crearOrganizacion(db, datos);
+  const nuevaOrg = await crearOrganizacion(db, datos, opciones);
 
   await InterceptorAuditoria.registrarMutacion(
     db,
@@ -323,14 +351,14 @@ export async function crearOrganizacionAuditada(db, sesion, datos) {
 /**
  * CRUD 14: UPDATE con trazabilidad en log_auditoria y guardia exclusiva de ROL_ADMIN (TTTRUCKS-37)
  */
-export async function actualizarOrganizacionAuditada(db, sesion, id_organizacion, cambios) {
+export async function actualizarOrganizacionAuditada(db, sesion, id_organizacion, cambios, opciones = {}) {
   verificarAdminOrganizacion(sesion);
   const anterior = await obtenerOrganizacionPorId(db, id_organizacion);
   if (!anterior) {
     throw new Error(`Organización con ID ${id_organizacion} no encontrada.`);
   }
 
-  const nuevo = await actualizarOrganizacion(db, id_organizacion, cambios);
+  const nuevo = await actualizarOrganizacion(db, id_organizacion, cambios, opciones);
 
   await InterceptorAuditoria.registrarMutacion(
     db,

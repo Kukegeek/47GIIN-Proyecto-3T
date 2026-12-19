@@ -30,6 +30,25 @@ export function normalizarEvento(evento, sesion = null) {
   const username = sesion?.username ?? evento.username ?? 'sistema';
   const rol_ejecutor = sesion?.rol ?? sesion?.rol_ejecutor ?? evento.rol_ejecutor ?? 'ROL_SISTEMA';
   const origen_sesion = sesion?.origen_sesion ?? evento.origen_sesion ?? 'local_pwa';
+  const ip_publica = evento.ip_publica ?? sesion?.ip_publica ?? null;
+
+  let valorNuevoFinal = evento.valor_nuevo;
+  if (ip_publica) {
+    if (valorNuevoFinal != null && typeof valorNuevoFinal === 'object' && !Array.isArray(valorNuevoFinal)) {
+      valorNuevoFinal = { ...valorNuevoFinal, ip_publica: valorNuevoFinal.ip_publica || ip_publica };
+    } else if (typeof valorNuevoFinal === 'string') {
+      try {
+        const parsed = JSON.parse(valorNuevoFinal);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          valorNuevoFinal = JSON.stringify({ ...parsed, ip_publica: parsed.ip_publica || ip_publica });
+        }
+      } catch {
+        // Mantener cadena literal si no es JSON objeto
+      }
+    } else if (valorNuevoFinal == null) {
+      valorNuevoFinal = { ip_publica };
+    }
+  }
 
   return {
     id_usuario,
@@ -39,7 +58,7 @@ export function normalizarEvento(evento, sesion = null) {
     entidad: evento.entidad,
     id_registro: evento.id_registro != null ? String(evento.id_registro) : null,
     valor_anterior: evento.valor_anterior != null ? (typeof evento.valor_anterior === 'object' ? JSON.stringify(evento.valor_anterior) : String(evento.valor_anterior)) : null,
-    valor_nuevo: evento.valor_nuevo != null ? (typeof evento.valor_nuevo === 'object' ? JSON.stringify(evento.valor_nuevo) : String(evento.valor_nuevo)) : null,
+    valor_nuevo: valorNuevoFinal != null ? (typeof valorNuevoFinal === 'object' ? JSON.stringify(valorNuevoFinal) : String(valorNuevoFinal)) : null,
     timestamp_utc: evento.timestamp_utc || new Date().toISOString(),
     origen_sesion
   };

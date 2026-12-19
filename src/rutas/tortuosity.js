@@ -221,6 +221,41 @@ export const RANGOS_DISTANCIA_PENINSULAR = Object.freeze([
 ]);
 
 /**
+ * Matriz de rangos peninsulares calibrada empíricamente contra 26 corredores reales OSRM
+ * con perfil de camión pesado segmento a segmento (autovía máx. 85 km/h, nacional <= 80 km/h).
+ */
+export const RANGOS_DISTANCIA_CALIBRADOS_OSRM = Object.freeze([
+  Object.freeze({
+    id: 'DISTRIBUCION_URBANA',
+    maxKm: 25,
+    factor: 1.32,
+    velocidadKmh: 52,
+    descripcion: 'Entornos metropolitanos y distribución capilar calibrados OSRM (< 25 km)',
+  }),
+  Object.freeze({
+    id: 'REGIONAL_COMARCAL',
+    maxKm: 100,
+    factor: 1.18,
+    velocidadKmh: 64,
+    descripcion: 'Conexiones comarcales y regionales calibradas OSRM (25 - 100 km)',
+  }),
+  Object.freeze({
+    id: 'INTERPROVINCIAL_MEDIA',
+    maxKm: 350,
+    factor: 1.21,
+    velocidadKmh: 78,
+    descripcion: 'Rutas interprovinciales calibradas OSRM (100 - 350 km)',
+  }),
+  Object.freeze({
+    id: 'CORREDOR_LARGA_DISTANCIA',
+    maxKm: Infinity,
+    factor: 1.26,
+    velocidadKmh: 81.5,
+    descripcion: 'Corredores troncales de larga distancia calibrados OSRM (> 350 km)',
+  }),
+]);
+
+/**
  * Identifica la zona geográfica española de una coordenada dada para detección insular
  * @param {object|Array} coord - Coordenada { lat, lon }
  * @returns {{ zona: string, subzona: string|null }} Zona y subzona identificada
@@ -379,8 +414,11 @@ export function resolverFactorYVelocidad(distanciaGeodesicaKm, opciones = {}) {
     };
   }
 
-  // 3. Resolución automática por matriz de rangos de distancia peninsular
-  for (const rango of RANGOS_DISTANCIA_PENINSULAR) {
+  // 3. Resolución automática por matriz de rangos de distancia peninsular (base o calibrada OSRM)
+  const tablaRangos = opciones.calibradoOsrm
+    ? RANGOS_DISTANCIA_CALIBRADOS_OSRM
+    : RANGOS_DISTANCIA_PENINSULAR;
+  for (const rango of tablaRangos) {
     if (distanciaGeodesicaKm <= rango.maxKm) {
       return {
         factor: rango.factor,
@@ -815,5 +853,6 @@ export const TortuosityEngine = Object.freeze({
   ZONAS: ZONAS_GEOGRAFICAS,
   PERFILES: PERFILES_TORTUOSIDAD,
   RANGOS: RANGOS_DISTANCIA_PENINSULAR,
+  RANGOS_CALIBRADOS_OSRM: RANGOS_DISTANCIA_CALIBRADOS_OSRM,
   PUERTOS: PUERTOS_FERRY_ESPANA,
 });

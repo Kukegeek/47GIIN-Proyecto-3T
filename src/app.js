@@ -1,27 +1,4092 @@
-// Tick Tock Trucks (3T) - Entrada principal
-// Arquitectura modular Vanilla JS (ES2024)
-import { SqliteClient } from './db/sqlite-client.js';
+/**
+ * Tick Tock Trucks (3T) — Interfaz Web Funcional (Alcance Sprints 1, 2 y 3)
+ * Conecta sobre `wa-sqlite` WebAssembly (15 tablas 3FN reales) los módulos de:
+ *  - Sprint 1: Login con email validado y auditoría (aciertos/errores), RBAC, Organización (CIF AEAT), Usuarios (DNI/NIE), Log Inmutable
+ *  - Sprint 2: Buscador CP/Población (ES.json), Planificador Híbrido (TortuosityEngine + CRUD 01/02), Mapa interactivo, Flota (Matrícula DGT), Semáforo Documental
+ *  - Sprint 3: Clima Predictivo (Cloudflare Weather Worker 0.08° + CRUD 03), Tacógrafo CE 561/2006 (overrides manuales + CRUD 10), Mantenimiento y Taller (CRUD 09 + Alertas)
+ */
 
-const dbClient = new SqliteClient();
+import { BrowserSqliteClient } from './db/browser-sqlite.js';
+import { activarInmutabilidad } from './audit/inmutabilidad.js';
+import {
+  TIPOS_INCIDENCIA_AUDITORIA,
+  registrarIncidenciaAuditoria,
+  enriquecerRegistroAuditoria,
+  filtrarLogsAuditoria,
+  filtrarLogsAuditoriaPorRol,
+  formatearDatosIntroducidos,
+} from './audit/filtros-auditoria.js';
+import { inicializarMatrizPermisos, listarTodosPermisos } from './auth/permisos.js';
+import { crearUsuario, listarUsuarios, bajaLogicaUsuario, obtenerUsuarioPorId, obtenerUsuarioPorEmail } from './auth/usuarios.js';
+import { autenticarConEmail, cerrarSesion, gestorSesion } from './auth/autenticacion.js';
+import {
+  crearOrganizacionAuditada,
+  obtenerOrganizacionActiva,
+  actualizarOrganizacionAuditada,
+} from './organizacion/organizacion.js';
+import { construirCabeceraInforme } from './organizacion/personalizacion.js';
+import { TortuosityEngine } from './rutas/tortuosity.js';
+import { calcularDistanciaHaversine } from './rutas/haversine.js';
+import { ajustarDuracionCamionOsrm } from './rutas/osrm-config.js';
+import { crearRutaAuditada, listarRutas, obtenerRutaPorId, actualizarRuta } from './rutas/ruta-crud.js';
+import {
+  PLATAFORMAS_NAVEGACION,
+  generarUrlPlataforma,
+  generarContenidoGpx,
+} from './rutas/navegadores-externos.js';
+import {
+  registrarEnvioRuta,
+  listarEnviosRuta,
+  listarConductoresConEnvios,
+} from './rutas/envio-ruta-crud.js';
+import { listarHitosPorRuta } from './rutas/hito-ruta-crud.js';
+import { RouteLayerRenderer } from './mapa/route-layers.js';
+import { BuscadorCPWeb } from './ui/buscador-cp-web.js';
+import { crearVehiculoAuditado, listarVehiculos } from './flota/vehiculo-crud.js';
+import { crearRemolqueAuditado, listarRemolques } from './flota/remolque-crud.js';
+import { vincularRemolqueATractora } from './flota/vinculacion-flota.js';
+import { crearDocumentoAuditado, renovarDocumento } from './documentacion/documento-crud.js';
+import { sincronizarSemaforosEnBaseDatos } from './documentacion/semaforo-motor.js';
+import { PanelSemaforoDocumental } from './documentacion/semaforo-ui.js';
+import { ClienteClimaCloudflare, calcularCeldasCuadricula } from './clima/weather-worker-client.js';
+import { DisparadorProcesoClima } from './clima/proceso-clima-disparador.js';
+import { listarClimaPorRuta } from './clima/clima-hito-crud.js';
+import {
+  crearEstadoConductorTacografo,
+  actualizarEstadoConductorManual,
+  formatearDuracionTacografo,
+} from './tacografo/motor-reglas-ce561.js';
+import { calcularYPersistirTacografoRuta, planificarTacografoRuta } from './tacografo/planificador-tacografo.js';
+import { listarRegistrosTacografo, regularizarRegistroTacografo } from './tacografo/reg-tacografo-crud.js';
+import { crearMantenimientoAuditado, listarMantenimientos, actualizarMantenimientoAuditado } from './taller/mantenimiento-crud.js';
+import { cerrarOrdenTallerAuditado, resumirCostesTallerVehiculo } from './taller/cierre-orden-taller.js';
+import { evaluarAlertasFlota, procesarRutaCompletadaYNotificarMantenimiento } from './taller/alertas-mantenimiento.js';
+import {
+  validarDniNieCif,
+  validarEmailEstricto,
+  validarPasswordSegura,
+  validarMatriculaEuropeaES,
+  ajustarFechaValida,
+  SERIE_MAXIMA_ACTUAL_DGT,
+} from './validacion/validadores-espanoles.js';
 
-export async function initApp() {
-  const container = document.getElementById('main-content');
-  if (!container) return;
+const db = new BrowserSqliteClient();
+const buscadorCP = new BuscadorCPWeb();
 
+let sesionActual = null;
+let ipPublicaCliente = '127.0.0.1';
+let vistaActiva = 'resumen';
+let climaCliente = null;
+let previewPlan = null;
+let ultimoResultadoClima = null;
+let ultimoPlanTacografo = null;
+let estadoDocFiltro = 'TODOS';
+let mapaLeafletInstancia = null;
+let capaBaseLeaflet = null;
+let renderizadorCapasRuta = null;
+let grupoCapasExtraMapa = null;
+let marcadoresPorClaveMapa = new Map();
+let hitosTimelineActual = [];
+let temaMapa = 'light'; // 'light' | 'dark'
+let cacheGeometriasOsrm = new Map();
+let ultimoAnalisisRuta = null; // { hitos, osrm, tortuosity, clima2h, paradasTacografo }
+let formRutaActual = {
+  origen: '30001 Murcia',
+  parada: '28756 Somosierra',
+  destino: '48001 Bilbao',
+  idVehiculo: null,
+};
+let filtroAudit = {
+  fechaDesde: '',
+  fechaHasta: '',
+  tipoIncidencia: 'TODOS',
+  textoBusqueda: '',
+};
+
+const STORAGE_SESION_KEY = 'tt_3t_sesion_activa_v1';
+const STORAGE_VISTA_KEY = 'tt_3t_vista_activa_v1';
+
+function guardarSesionLocal(sesion) {
   try {
-    container.innerHTML = '<p>Iniciando Web Worker SQLite sobre OPFS...</p>';
-    const estado = await dbClient.inicializar();
-    container.innerHTML = `
-      <div class="card">
-        <h2>Motor de Base de Datos Local-First</h2>
-        <p><strong>Estado:</strong> Conectado y listo</p>
-        <p><strong>Almacenamiento:</strong> ${estado.storageType}</p>
-        <p><strong>Base de datos:</strong> ${estado.dbName}</p>
-      </div>
-    `;
-  } catch (error) {
-    container.innerHTML = `<p class="error">Error al iniciar motor local: ${error.message}</p>`;
+    if (sesion) {
+      const json = JSON.stringify(sesion);
+      localStorage.setItem(STORAGE_SESION_KEY, json);
+      sessionStorage.setItem(STORAGE_SESION_KEY, json);
+    } else {
+      localStorage.removeItem(STORAGE_SESION_KEY);
+      sessionStorage.removeItem(STORAGE_SESION_KEY);
+    }
+  } catch {}
+}
+
+function leerSesionLocal() {
+  try {
+    const raw = localStorage.getItem(STORAGE_SESION_KEY) || sessionStorage.getItem(STORAGE_SESION_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
   }
 }
 
-document.addEventListener('DOMContentLoaded', initApp);
+function enmascararIp(ip) {
+  const s = String(ip ?? '').trim();
+  if (!s || s === 'No disponible') return s || 'No disponible';
+  const partes = s.split('.');
+  if (partes.length === 4) {
+    return `${partes[0]}.${partes[1]}.xxx.xxx`;
+  }
+  return s;
+}
+
+async function obtenerIpPublicaCliente() {
+  try {
+    const r = await fetch('/api/client-ip', { headers: { Accept: 'application/json' } });
+    if (r.ok) {
+      const data = await r.json();
+      if (data?.ip) {
+        ipPublicaCliente = String(data.ip).trim();
+      }
+    }
+  } catch {}
+  const pill = document.getElementById('ip-status-pill');
+  if (pill) pill.textContent = `IP: ${enmascararIp(ipPublicaCliente)}`;
+  return ipPublicaCliente;
+}
+
+function esc(s) {
+  return String(s ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function isoDiasDesdeHoy(dias) {
+  const d = new Date();
+  d.setUTCDate(d.getUTCDate() + dias);
+  return d.toISOString().slice(0, 10);
+}
+
+// =====================================================================
+// 1. BOOTSTRAP REAL EN WA-SQLITE + SEED DE DATOS DEMO (SPRINTS 1–3)
+// =====================================================================
+async function bootstrapSistema() {
+  const bootEl = document.getElementById('boot-status');
+  try {
+    const info = await db.inicializar();
+    // Resolver IP pública en segundo plano sin bloquear el arranque ni la restauración de sesión en F5
+    obtenerIpPublicaCliente().then((ip) => {
+      if (sesionActual) {
+        sesionActual.ip_publica = ip;
+        guardarSesionLocal(sesionActual);
+      }
+    });
+    const ddlRes = await fetch('/sql/schema.sql');
+    const ddlSql = await ddlRes.text();
+    await db.ejecutar(ddlSql);
+    await activarInmutabilidad(db);
+    await inicializarMatrizPermisos(db);
+
+    // Seed inicial realista si la BD está vacía
+    const users = await listarUsuarios(db);
+    if (users.length === 0) {
+      const admin = await crearUsuario(
+        db,
+        {
+          username: 'admin_3t',
+          password: 'Admin3T2026!',
+          nombre: 'Jesús',
+          apellidos: 'Navarro Cuquejo',
+          email: 'admin@ticktocktrucks.es',
+          rol: 'ROL_ADMIN',
+          dni: '12345678Z',
+        },
+        { validacionEstricta: true }
+      );
+      const conductor = await crearUsuario(
+        db,
+        {
+          username: 'conductor_1',
+          password: 'Ruta3T2026!',
+          nombre: 'Carlos',
+          apellidos: 'Martínez López',
+          email: 'conductor@ticktocktrucks.es',
+          rol: 'ROL_CONDUCTOR',
+          dni: '00000000T',
+        },
+        { validacionEstricta: true }
+      );
+
+      const sesionSeed = {
+        id_usuario: admin.id_usuario,
+        username: admin.username,
+        rol: admin.rol,
+        origen_sesion: 'seed_inicial',
+        ip_publica: ipPublicaCliente,
+      };
+
+      await crearOrganizacionAuditada(
+        db,
+        sesionSeed,
+        {
+          cif: 'B12345674',
+          razon_social: 'Transportes Tick Tock Trucks Ibérica S.L.',
+          direccion: 'Polígono Industrial Oeste, Parcela 14',
+          cp: '30169',
+          ciudad: 'San Ginés',
+          provincia: 'Murcia',
+          telefono: '+34 968 123 456',
+          email: 'contacto@ticktocktrucks.es',
+        },
+        { validacionEstricta: true }
+      );
+
+      const v1 = await crearVehiculoAuditado(
+        db,
+        sesionSeed,
+        {
+          matricula: '4821-MCD',
+          marca: 'Scania',
+          modelo: 'R450 Highline',
+          mma: 40,
+          consumo_medio: 29.4,
+          km_actuales: 148200,
+          id_conductor: conductor.id_usuario,
+          estado: 'ACTIVO',
+        },
+        { validacionEstricta: true }
+      );
+      const v2 = await crearVehiculoAuditado(
+        db,
+        sesionSeed,
+        {
+          matricula: '7390-NBJ',
+          marca: 'Volvo',
+          modelo: 'FH 500 Aero',
+          mma: 40,
+          consumo_medio: 28.8,
+          km_actuales: 91500,
+          estado: 'ACTIVO',
+        },
+        { validacionEstricta: true }
+      );
+
+      const r1 = await crearRemolqueAuditado(
+        db,
+        sesionSeed,
+        {
+          matricula: 'R-1240-BCD',
+          tipo_caja: 'FRIGORIFICO',
+          num_ejes: 3,
+          carga_max: 26,
+          id_vehiculo: v1.id_vehiculo,
+        },
+        { validacionEstricta: true }
+      );
+
+      // Documentos iniciales para Semáforo (CP-05: ITV +15 días AMARILLO)
+      await crearDocumentoAuditado(db, sesionSeed, {
+        id_vehiculo: v1.id_vehiculo,
+        tipo_documento: 'ITV',
+        numero_poliza_o_doc: 'ITV-MU-2026-4821',
+        fecha_vencimiento: isoDiasDesdeHoy(15),
+        coste: 89.5,
+      });
+      await crearDocumentoAuditado(db, sesionSeed, {
+        id_vehiculo: v1.id_vehiculo,
+        tipo_documento: 'SEGURO',
+        numero_poliza_o_doc: 'POL-RC-902184',
+        fecha_vencimiento: isoDiasDesdeHoy(180),
+        coste: 1850,
+      });
+      await crearDocumentoAuditado(db, sesionSeed, {
+        id_vehiculo: v2.id_vehiculo,
+        tipo_documento: 'TACOGRAFO_CALIBRACION',
+        numero_poliza_o_doc: 'REV-TACO-7390',
+        fecha_vencimiento: isoDiasDesdeHoy(-4),
+        coste: 145,
+      });
+
+      // Mantenimientos preventivos iniciales (CRUD 09)
+      await crearMantenimientoAuditado(db, sesionSeed, {
+        id_vehiculo: v1.id_vehiculo,
+        tipo: 'PREVENTIVO',
+        descripcion: 'Revisión integral 150.000 km (aceite, filtros y válvulas)',
+        km_programado: 150000,
+        fecha_programada: isoDiasDesdeHoy(22),
+      });
+      await crearMantenimientoAuditado(db, sesionSeed, {
+        id_vehiculo: v2.id_vehiculo,
+        tipo: 'FRENOS',
+        descripcion: 'Sustitución discos y pastillas eje tractor',
+        km_programado: 95000,
+        fecha_programada: isoDiasDesdeHoy(45),
+      });
+
+      // Ruta inicial Murcia -> Somosierra -> Bilbao con hitos horarios
+      const salidaIso = new Date().toISOString();
+      const etaSom = new Date(Date.now() + 4 * 3600 * 1000).toISOString();
+      const etaBil = new Date(Date.now() + 8.5 * 3600 * 1000).toISOString();
+
+      await crearRutaAuditada(db, sesionSeed, {
+        id_usuario: conductor.id_usuario,
+        id_vehiculo: v1.id_vehiculo,
+        id_remolque: r1.id_remolque,
+        nombre_ruta: 'Corredor Murcia → Somosierra → Bilbao',
+        origen_texto: 'Murcia (30001)',
+        origen_cp: '30001',
+        origen_lat: 37.9922,
+        origen_lon: -1.1307,
+        destino_texto: 'Bilbao (48001)',
+        destino_cp: '48001',
+        destino_lat: 43.263,
+        destino_lon: -2.935,
+        distancia_km: 788.75,
+        duracion_segundos: 32130,
+        fecha_salida: salidaIso,
+        estado: 'PLANIFICADA',
+        hitos: [
+          { orden: 1, tipo_hito: 'ORIGEN', poblacion: 'Murcia (30001)', lat: 37.9922, lon: -1.1307, eta_estimada: salidaIso },
+          { orden: 2, tipo_hito: 'PARADA', poblacion: 'Puerto de Somosierra', lat: 41.1325, lon: -3.5818, eta_estimada: etaSom, tiempo_estancia_min: 30 },
+          { orden: 3, tipo_hito: 'DESTINO', poblacion: 'Bilbao (48001)', lat: 43.263, lon: -2.935, eta_estimada: etaBil },
+        ],
+      });
+    }
+
+    // Seed idempotente ampliado: 23 cabezas tractoras y 35 semirremolques en estados variados (auditados en log_auditoria)
+    const vehExistentes = await listarVehiculos(db);
+    const remExistentes = await listarRemolques(db);
+    if (vehExistentes.length < 23 || remExistentes.length < 35) {
+      const usuariosSeed = await listarUsuarios(db);
+      const adminSeed = usuariosSeed.find((u) => u.rol === 'ROL_ADMIN') || usuariosSeed[0];
+      const condSeed = usuariosSeed.find((u) => u.rol === 'ROL_CONDUCTOR') || adminSeed;
+      const sesionFlotaSeed = {
+        id_usuario: adminSeed?.id_usuario ?? 1,
+        username: adminSeed?.username || 'admin_3t',
+        rol: adminSeed?.rol || 'ROL_ADMIN',
+        origen_sesion: 'seed_flota_ampliada',
+        ip_publica: ipPublicaCliente,
+      };
+
+      const matsVeh = new Set(vehExistentes.map((v) => v.matricula));
+      const catalogoTractoras = [
+        { matricula: '1042-LBC', marca: 'Scania', modelo: 'S500 V8', mma: 40, consumo_medio: 30.1, km_actuales: 184300, estado: 'ACTIVO' },
+        { matricula: '1185-LDF', marca: 'Volvo', modelo: 'FH 460 Globetrotter', mma: 40, consumo_medio: 28.4, km_actuales: 212400, estado: 'OCUPADO', id_conductor: condSeed?.id_usuario ?? null },
+        { matricula: '1520-LFG', marca: 'Mercedes-Benz', modelo: 'Actros 1848', mma: 40, consumo_medio: 29.0, km_actuales: 164800, estado: 'EN_REVISION' },
+        { matricula: '1894-LGH', marca: 'DAF', modelo: 'XF 480 FT', mma: 40, consumo_medio: 27.9, km_actuales: 198100, estado: 'DOC_PENDIENTE' },
+        { matricula: '2140-LJK', marca: 'MAN', modelo: 'TGX 18.510', mma: 40, consumo_medio: 29.8, km_actuales: 132700, estado: 'EN_TALLER' },
+        { matricula: '2478-LKM', marca: 'Iveco', modelo: 'S-Way 490', mma: 40, consumo_medio: 29.2, km_actuales: 175600, estado: 'ACTIVO' },
+        { matricula: '2831-LMN', marca: 'Renault Trucks', modelo: 'T High 480', mma: 40, consumo_medio: 28.6, km_actuales: 144900, estado: 'OCUPADO' },
+        { matricula: '3105-LNP', marca: 'Scania', modelo: 'R410 LNG', mma: 40, consumo_medio: 26.5, km_actuales: 98400, estado: 'ACTIVO' },
+        { matricula: '3492-LPR', marca: 'Volvo', modelo: 'FH16 540', mma: 40, consumo_medio: 31.2, km_actuales: 241000, estado: 'EN_REVISION' },
+        { matricula: '3820-LRS', marca: 'Mercedes-Benz', modelo: 'Actros 1851', mma: 40, consumo_medio: 29.6, km_actuales: 118500, estado: 'DOC_PENDIENTE' },
+        { matricula: '4167-LST', marca: 'DAF', modelo: 'XG+ 530', mma: 40, consumo_medio: 28.2, km_actuales: 87300, estado: 'ACTIVO' },
+        { matricula: '4512-LTV', marca: 'MAN', modelo: 'TGX 18.470', mma: 40, consumo_medio: 28.9, km_actuales: 159200, estado: 'OCUPADO' },
+        { matricula: '4903-LVW', marca: 'Iveco', modelo: 'S-Way 460', mma: 40, consumo_medio: 29.1, km_actuales: 204700, estado: 'EN_TALLER' },
+        { matricula: '5284-LWX', marca: 'Renault Trucks', modelo: 'T440 Evo', mma: 40, consumo_medio: 28.5, km_actuales: 171300, estado: 'ACTIVO' },
+        { matricula: '5619-LXY', marca: 'Scania', modelo: 'R500 Super', mma: 40, consumo_medio: 27.6, km_actuales: 63800, estado: 'OCUPADO' },
+        { matricula: '5940-LYZ', marca: 'Volvo', modelo: 'FM 460', mma: 40, consumo_medio: 28.7, km_actuales: 149500, estado: 'EN_REVISION' },
+        { matricula: '6328-MBD', marca: 'Mercedes-Benz', modelo: 'Actros 1845', mma: 40, consumo_medio: 28.3, km_actuales: 189400, estado: 'ACTIVO' },
+        { matricula: '6751-MCF', marca: 'DAF', modelo: 'XF 450', mma: 40, consumo_medio: 27.8, km_actuales: 121600, estado: 'DOC_PENDIENTE' },
+        { matricula: '7084-MDG', marca: 'MAN', modelo: 'TGS 18.430', mma: 40, consumo_medio: 29.4, km_actuales: 168000, estado: 'ACTIVO' },
+        { matricula: '7612-MFH', marca: 'Iveco', modelo: 'S-Way 530', mma: 40, consumo_medio: 30.0, km_actuales: 95200, estado: 'EN_TALLER' },
+        { matricula: '8095-MGJ', marca: 'Renault Trucks', modelo: 'T520 High', mma: 40, consumo_medio: 29.7, km_actuales: 112300, estado: 'OCUPADO' },
+      ];
+
+      for (const item of catalogoTractoras) {
+        if (!matsVeh.has(item.matricula)) {
+          try {
+            await crearVehiculoAuditado(db, sesionFlotaSeed, item, { validacionEstricta: true });
+            matsVeh.add(item.matricula);
+          } catch {}
+        }
+      }
+
+      const todosVeh = await listarVehiculos(db);
+      const matsRem = new Set(remExistentes.map((r) => r.matricula));
+      const tiposCaja = ['FRIGORIFICO', 'LONA', 'FURGON', 'CISTERNA', 'PLATAFORMA'];
+      const seriesRem = [
+        'BCF', 'BDG', 'BFH', 'BGJ', 'BHK', 'BJL', 'BKM', 'BLN', 'BMP', 'BNR',
+        'BPS', 'BRT', 'BSV', 'BTW', 'BVX', 'BWY', 'BXZ', 'CBD', 'CDF', 'CFG',
+        'CGH', 'CHJ', 'CJK', 'CKL', 'CLM', 'CMN', 'CNP', 'CPR', 'CRS', 'CST',
+        'CTV', 'CVW', 'CWX', 'CXY',
+      ];
+      for (let i = 0; i < seriesRem.length; i++) {
+        const mat = `R-${String(2100 + i * 73).slice(0, 4)}-${seriesRem[i]}`;
+        if (!matsRem.has(mat)) {
+          const vehAsig = i < 16 && todosVeh[i] ? todosVeh[i].id_vehiculo : null;
+          try {
+            await crearRemolqueAuditado(
+              db,
+              sesionFlotaSeed,
+              {
+                matricula: mat,
+                tipo_caja: tiposCaja[i % tiposCaja.length],
+                num_ejes: i % 4 === 0 ? 2 : 3,
+                carga_max: i % 5 === 0 ? 24 : 26,
+                id_vehiculo: vehAsig,
+              },
+              { validacionEstricta: true }
+            );
+            matsRem.add(mat);
+          } catch {}
+        }
+      }
+    }
+
+    climaCliente = new ClienteClimaCloudflare({
+      baseUrl: window.location.origin,
+      fetchFn: (...args) => window.fetch(...args),
+    });
+
+    bootEl.className = 'alert ok';
+    bootEl.innerHTML = '<strong>Plataforma lista:</strong> todos los servicios operativos.';
+    const dbPill = document.getElementById('db-status-pill');
+    if (dbPill) dbPill.textContent = 'Sistema activo';
+
+    // Cargar índice de códigos postales en segundo plano de forma transparente
+    buscadorCP.cargarCatalogoCompleto().catch(() => {});
+
+    // Restaurar sesión persistida tras recarga (F5) si el usuario sigue activo en base de datos
+    const sesionGuardada = leerSesionLocal();
+    if (sesionGuardada?.id_usuario || sesionGuardada?.email) {
+      let usuarioDb = sesionGuardada.id_usuario
+        ? await obtenerUsuarioPorId(db, sesionGuardada.id_usuario)
+        : null;
+      if (!usuarioDb && sesionGuardada.email) {
+        usuarioDb = await obtenerUsuarioPorEmail(db, sesionGuardada.email);
+      }
+      if (usuarioDb && Number(usuarioDb.activo) === 1) {
+        const sesionRestaurada = gestorSesion.iniciar({
+          ...sesionGuardada,
+          id_usuario: usuarioDb.id_usuario,
+          username: usuarioDb.username,
+          nombre: usuarioDb.nombre,
+          apellidos: usuarioDb.apellidos,
+          email: usuarioDb.email,
+          rol: usuarioDb.rol,
+          ip_publica: ipPublicaCliente,
+        });
+        sesionActual = { ...sesionRestaurada, ip_publica: ipPublicaCliente };
+        guardarSesionLocal(sesionActual);
+        const vistaDefecto = sesionRestaurada.rol === 'ROL_ADMIN' ? 'resumen' : 'rutas';
+        const vistaGuardada = localStorage.getItem(STORAGE_VISTA_KEY) || sessionStorage.getItem(STORAGE_VISTA_KEY);
+        await mostrarAppAutenticada(vistaGuardada || vistaDefecto);
+      } else {
+        guardarSesionLocal(null);
+        document.getElementById('app-shell').classList.add('hidden');
+        document.getElementById('login-screen').classList.remove('hidden');
+      }
+    } else {
+      document.getElementById('app-shell').classList.add('hidden');
+      document.getElementById('login-screen').classList.remove('hidden');
+    }
+  } catch (err) {
+    bootEl.className = 'alert err';
+    bootEl.textContent = `No se pudieron inicializar los servicios: ${err.message}`;
+  }
+}
+
+// =====================================================================
+// 2. ACCESO DE USUARIOS CON VALIDACIÓN DE EMAIL Y AUDITORÍA
+// =====================================================================
+function setupLoginHandlers() {
+  const emailInput = document.getElementById('login-email');
+  const passInput = document.getElementById('login-password');
+  const emailHint = document.getElementById('login-email-hint');
+  const passHint = document.getElementById('login-password-hint');
+  const feedback = document.getElementById('login-feedback');
+
+  emailInput.addEventListener('input', () => {
+    const val = emailInput.value;
+    if (!val.trim()) {
+      emailInput.className = '';
+      emailHint.className = 'field-hint info';
+      emailHint.textContent = 'Introduce tu correo corporativo registrado.';
+      return;
+    }
+    const r = validarEmailEstricto(val);
+    emailInput.className = r.valido ? 'is-valid' : 'is-invalid';
+    emailHint.className = r.valido ? 'field-hint ok' : 'field-hint err';
+    emailHint.textContent = r.valido
+      ? `✓ Formato de correo válido (.${r.tld})`
+      : `✕ ${r.error}`;
+  });
+
+  if (passHint) {
+    passInput.addEventListener('input', () => {
+      const val = passInput.value;
+      if (!val) {
+        passInput.className = '';
+        passHint.className = 'field-hint info';
+        passHint.textContent = 'Mín. 8 caracteres: mayúscula, minúscula, número y carácter especial.';
+        return;
+      }
+      const r = validarPasswordSegura(val);
+      passInput.className = r.valido ? 'is-valid' : 'is-invalid';
+      passHint.className = r.valido ? 'field-hint ok' : 'field-hint err';
+      passHint.textContent = r.valido
+        ? '✓ Contraseña segura (≥8 chars, Mayús, minús, número y especial)'
+        : `✕ ${r.error}`;
+    });
+  }
+
+  document.getElementById('login-form').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    feedback.innerHTML = '';
+    try {
+      const sesion = await autenticarConEmail(db, emailInput.value, passInput.value, {
+        origen_sesion: 'web_app',
+        gestor: gestorSesion,
+        ip_publica: ipPublicaCliente,
+      });
+      sesionActual = { ...sesion, ip_publica: ipPublicaCliente };
+      guardarSesionLocal(sesionActual);
+      const vistaInicial = sesion.rol === 'ROL_ADMIN' ? 'resumen' : 'rutas';
+      await mostrarAppAutenticada(vistaInicial);
+    } catch (err) {
+      feedback.innerHTML = `<div class="alert err"><strong>Acceso denegado:</strong> ${esc(err.message)}</div>`;
+    }
+  });
+
+  const btnLogout = document.getElementById('btn-logout');
+  btnLogout.addEventListener('click', async () => {
+    btnLogout.disabled = true;
+    try {
+      const sesionSaliente = sesionActual || gestorSesion.obtener() || leerSesionLocal();
+      if (sesionSaliente) {
+        await registrarIncidenciaAuditoria(
+          db,
+          {
+            tipo_incidencia: 'LOGOUT',
+            entidad: 'usuario',
+            accion: 'LOGIN',
+            id_registro: sesionSaliente.id_usuario ?? null,
+            resultado: 'INFO',
+            motivo: 'CIERRE_SESION_USUARIO',
+            ip_publica: ipPublicaCliente,
+            datos_introducidos: {
+              email: sesionSaliente.email || '',
+              username: sesionSaliente.username || '',
+              rol: sesionSaliente.rol || '',
+            },
+          },
+          sesionSaliente
+        );
+      }
+    } catch (err) {
+      console.error('Error registrando cierre de sesión en auditoría:', err);
+    } finally {
+      cerrarSesion(gestorSesion);
+      sesionActual = null;
+      guardarSesionLocal(null);
+      try { localStorage.removeItem(STORAGE_VISTA_KEY); } catch {}
+      if (mapaLeafletInstancia) {
+        mapaLeafletInstancia.remove();
+        mapaLeafletInstancia = null;
+      }
+      document.getElementById('app-shell').classList.add('hidden');
+      document.getElementById('login-screen').classList.remove('hidden');
+      btnLogout.disabled = false;
+    }
+  });
+}
+
+// =====================================================================
+// 3. NAVEGACIÓN PRINCIPAL
+// =====================================================================
+const VISTAS = [
+  { id: 'rutas', titulo: 'Rutas, Mapa y Clima', soloAdmin: false },
+  { id: 'viajes', titulo: 'Registro de Viajes', soloAdmin: false },
+  { id: 'tacografo', titulo: 'Tacógrafo Digital', soloAdmin: false },
+  { id: 'flota', titulo: 'Flota', soloAdmin: false },
+  { id: 'documentos', titulo: 'Documentación', soloAdmin: false },
+  { id: 'taller', titulo: 'Taller', soloAdmin: false },
+  { id: 'resumen', titulo: 'Auditoría', soloAdmin: false },
+  { id: 'admin', titulo: 'Empresa y Usuarios', soloAdmin: true },
+];
+
+async function mostrarAppAutenticada(vistaInicial = null) {
+  document.getElementById('login-screen').classList.add('hidden');
+  document.getElementById('app-shell').classList.remove('hidden');
+  document.getElementById('user-name-lbl').textContent = `${sesionActual.nombre} ${sesionActual.apellidos || ''}`.trim();
+  document.getElementById('user-email-lbl').textContent = sesionActual.email || sesionActual.username;
+  document.getElementById('user-role-lbl').textContent = sesionActual.rol === 'ROL_ADMIN' ? 'Administrador' : 'Conductor';
+
+  const org = await obtenerOrganizacionActiva(db);
+  if (org) {
+    document.getElementById('side-org-name').textContent = `${org.razon_social} · ${org.cif}`;
+  }
+
+  const esAdmin = sesionActual?.rol === 'ROL_ADMIN';
+  const fallbackVista = esAdmin ? 'resumen' : 'rutas';
+  const targetVista = vistaInicial || fallbackVista;
+  const permitida = VISTAS.find((v) => v.id === targetVista && (!v.soloAdmin || esAdmin));
+  vistaActiva = permitida ? permitida.id : fallbackVista;
+  renderSidebar();
+  await renderVistaActual();
+}
+
+function renderSidebar() {
+  const nav = document.getElementById('nav-list');
+  const esAdmin = sesionActual?.rol === 'ROL_ADMIN';
+  nav.innerHTML = VISTAS.filter((v) => !v.soloAdmin || esAdmin)
+    .map(
+      (v) => `<button type="button" class="nav-item ${v.id === vistaActiva ? 'active' : ''}" data-view="${v.id}">
+        <span>${v.titulo}</span>
+      </button>`
+    )
+    .join('');
+
+  nav.querySelectorAll('.nav-item').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      vistaActiva = btn.dataset.view;
+      try { localStorage.setItem(STORAGE_VISTA_KEY, vistaActiva); } catch {}
+      renderSidebar();
+      await renderVistaActual();
+    });
+  });
+}
+
+async function renderVistaActual() {
+  const meta = VISTAS.find((v) => v.id === vistaActiva) || VISTAS[0];
+  const topTitle = document.getElementById('topbar-title');
+  if (topTitle) topTitle.textContent = meta.titulo;
+  const cont = document.getElementById('view-container');
+  cont.innerHTML = '<div class="alert">Cargando vista...</div>';
+
+  try {
+    if (vistaActiva === 'resumen') await renderVistaResumen(cont);
+    else if (vistaActiva === 'rutas') await renderVistaRutasClima(cont);
+    else if (vistaActiva === 'viajes') await renderVistaViajes(cont);
+    else if (vistaActiva === 'tacografo') await renderVistaTacografo(cont);
+    else if (vistaActiva === 'flota') await renderVistaFlota(cont);
+    else if (vistaActiva === 'documentos') await renderVistaDocumentos(cont);
+    else if (vistaActiva === 'taller') await renderVistaTaller(cont);
+    else if (vistaActiva === 'admin') await renderVistaAdmin(cont);
+  } catch (err) {
+    console.error('Error en vista ' + vistaActiva + ':', err);
+    cont.innerHTML = `<div class="alert err"><strong>Error en vista ${esc(meta.titulo)}:</strong> ${esc(err.message)}</div>`;
+  }
+}
+
+// =====================================================================
+// VISTA 1: RESUMEN GLOBAL Y LOG DE AUDITORÍA INMUTABLE (SPRINT 1)
+// =====================================================================
+async function renderVistaResumen(cont) {
+  const [vehiculos, rutas, logsTodos, alertasTaller] = await Promise.all([
+    listarVehiculos(db, { soloActivos: true }),
+    listarRutas(db),
+    db.consultar('SELECT * FROM log_auditoria ORDER BY id_log DESC LIMIT 250;'),
+    evaluarAlertasFlota(db),
+  ]);
+
+  const esAdmin = sesionActual?.rol === 'ROL_ADMIN';
+  const logsCrudos = filtrarLogsAuditoriaPorRol(logsTodos, sesionActual);
+
+  const enriquecidosTodos = logsCrudos.map(enriquecerRegistroAuditoria);
+  const okLogins = enriquecidosTodos.filter((l) => l.tipo_incidencia === 'LOGIN_CORRECTO').length;
+  const errLogins = enriquecidosTodos.filter((l) => l.tipo_incidencia === 'LOGIN_INCORRECTO').length;
+  const errValidaciones = enriquecidosTodos.filter((l) =>
+    ['MATRICULA_ERRONEA', 'DNI_NIE_ERRONEO', 'CIF_ERRONEO', 'EMAIL_ERRONEO', 'PASSWORD_ERRONEA'].includes(l.tipo_incidencia)
+  ).length;
+
+  const conteosPorTipo = new Map();
+  for (const item of enriquecidosTodos) {
+    conteosPorTipo.set(item.tipo_incidencia, (conteosPorTipo.get(item.tipo_incidencia) || 0) + 1);
+  }
+
+  const tiposVisibles = esAdmin
+    ? TIPOS_INCIDENCIA_AUDITORIA
+    : TIPOS_INCIDENCIA_AUDITORIA.filter((t) => t.id !== 'LOGIN_INCORRECTO');
+  if (!esAdmin && filtroAudit.tipoIncidencia === 'LOGIN_INCORRECTO') {
+    filtroAudit.tipoIncidencia = 'TODOS';
+  }
+
+  cont.innerHTML = `
+    <div class="kpi-grid">
+      <div class="kpi-card green"><div class="kpi-val">${vehiculos.length}</div><div class="kpi-lbl">Tractoras activas</div></div>
+      <div class="kpi-card"><div class="kpi-val">${rutas.length}</div><div class="kpi-lbl">Rutas planificadas</div></div>
+      <div class="kpi-card ${errValidaciones > 0 ? 'amber' : 'green'}"><div class="kpi-val">${errValidaciones}</div><div class="kpi-lbl">Incidencias de validación</div></div>
+      <div class="kpi-card ${errLogins > 0 ? 'red' : 'green'}"><div class="kpi-val">${esAdmin ? `${okLogins} OK / ${errLogins} ERR` : `${okLogins} OK`}</div><div class="kpi-lbl">${esAdmin ? 'Accesos registrados' : 'Mis accesos correctos'}</div></div>
+    </div>
+
+    <div class="card">
+      <h3>
+        <span>${esAdmin ? 'Registro de Auditoría e Incidencias' : 'Mi Actividad y Auditoría'}</span>
+        <span class="pill VERDE">${esAdmin ? 'Registro protegido (solo lectura)' : 'Solo tu actividad (sin logins erróneos)'}</span>
+      </h3>
+
+      <div class="audit-filters">
+        <div class="field">
+          <label for="audit-f-desde">Fecha desde</label>
+          <input id="audit-f-desde" type="date" value="${esc(filtroAudit.fechaDesde)}" />
+        </div>
+        <div class="field">
+          <label for="audit-f-hasta">Fecha hasta</label>
+          <input id="audit-f-hasta" type="date" value="${esc(filtroAudit.fechaHasta)}" />
+        </div>
+        <div class="field">
+          <label for="audit-f-tipo">Tipo de incidencia</label>
+          <select id="audit-f-tipo">
+            ${tiposVisibles.map((t) => {
+              const cnt = t.id === 'TODOS' ? enriquecidosTodos.length : (conteosPorTipo.get(t.id) || 0);
+              const sel = filtroAudit.tipoIncidencia === t.id ? 'selected' : '';
+              return `<option value="${esc(t.id)}" ${sel}>${esc(t.etiqueta)} (${cnt})</option>`;
+            }).join('')}
+          </select>
+        </div>
+        <div class="field">
+          <label for="audit-f-q">Buscar (IP, matrícula, DNI/CIF, email, usuario...)</label>
+          <input id="audit-f-q" type="search" placeholder="Ej. 5120 TDS, B12345678, 12345678A, intruso@..." value="${esc(filtroAudit.textoBusqueda)}" />
+        </div>
+        <div>
+          <button type="button" class="btn sm" id="audit-f-reset" style="height:34px;">Limpiar filtros</button>
+        </div>
+      </div>
+
+      <div class="audit-meta-bar">
+        <span id="audit-count-lbl">Cargando registros...</span>
+        <span>IP pública actual de sesión: <span class="ip-tag">${esc(enmascararIp(ipPublicaCliente))}</span></span>
+      </div>
+
+      <div class="table-wrap">
+        <table class="tbl">
+          <thead>
+            <tr>
+              <th>ID</th>
+              <th>Fecha / Hora UTC</th>
+              <th>IP Pública</th>
+              <th>Tipo de Incidencia</th>
+              <th>Usuario / Rol</th>
+              <th>Datos Introducidos</th>
+              <th>Motivo / Detalle</th>
+            </tr>
+          </thead>
+          <tbody id="audit-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+  `;
+
+  const tbody = document.getElementById('audit-tbody');
+  const countLbl = document.getElementById('audit-count-lbl');
+  const fDesde = document.getElementById('audit-f-desde');
+  const fHasta = document.getElementById('audit-f-hasta');
+  const fTipo = document.getElementById('audit-f-tipo');
+  const fQ = document.getElementById('audit-f-q');
+
+  const pintarTabla = () => {
+    const filtrados = filtrarLogsAuditoria(logsCrudos, filtroAudit);
+    countLbl.textContent = `Mostrando ${filtrados.length} de ${logsCrudos.length} registros auditados`;
+
+    if (filtrados.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="7" style="text-align:center;color:#94a3b8;padding:18px;">No existen registros de auditoría que coincidan con los filtros seleccionados.</td></tr>';
+      return;
+    }
+
+    tbody.innerHTML = filtrados
+      .map((l) => {
+        const pillClass = l.resultado === 'ERROR' ? 'ERROR' : l.resultado === 'EXITO' ? 'EXITO' : 'INFO';
+        const datosTexto = formatearDatosIntroducidos(l.datos_introducidos);
+        const motivoTexto = l.motivo || `${l.accion} sobre ${l.entidad}${l.id_registro ? ` #${l.id_registro}` : ''}`;
+        return `<tr>
+          <td>#${l.id_log}</td>
+          <td style="white-space:nowrap;"><code>${esc((l.timestamp_utc || '').replace('T', ' ').slice(0, 19))}</code></td>
+          <td><span class="ip-tag">${esc(enmascararIp(l.ip_publica))}</span></td>
+          <td><span class="pill ${pillClass}">${esc(l.etiqueta_tipo)}</span></td>
+          <td>
+            <div style="font-weight:600;color:#e2e8f0;">${esc(l.username)}</div>
+            <div style="font-size:10.5px;color:#94a3b8;">${esc(l.rol_ejecutor)}</div>
+          </td>
+          <td class="audit-data-cell">${esc(datosTexto)}</td>
+          <td style="font-size:11.6px;max-width:260px;">${esc(motivoTexto)}</td>
+        </tr>`;
+      })
+      .join('');
+  };
+
+  const aplicarFiltros = () => {
+    filtroAudit = {
+      fechaDesde: fDesde.value,
+      fechaHasta: fHasta.value,
+      tipoIncidencia: fTipo.value,
+      textoBusqueda: fQ.value,
+    };
+    pintarTabla();
+  };
+
+  fDesde.addEventListener('change', aplicarFiltros);
+  fHasta.addEventListener('change', aplicarFiltros);
+  fTipo.addEventListener('change', aplicarFiltros);
+  fQ.addEventListener('input', aplicarFiltros);
+  document.getElementById('audit-f-reset').addEventListener('click', () => {
+    fDesde.value = '';
+    fHasta.value = '';
+    fTipo.value = 'TODOS';
+    fQ.value = '';
+    aplicarFiltros();
+  });
+
+  pintarTabla();
+}
+
+// =====================================================================
+// VISTA 2: PLANIFICADOR DE RUTAS, MAPA INTERACTIVO LEAFLET Y CLIMA
+// =====================================================================
+async function consultarRutaVialReal(hitos) {
+  if (!Array.isArray(hitos) || hitos.length < 2) return null;
+  const coordsStr = hitos.map((h) => `${Number(h.lon).toFixed(5)},${Number(h.lat).toFixed(5)}`).join(';');
+  if (cacheGeometriasOsrm.has(coordsStr)) {
+    return cacheGeometriasOsrm.get(coordsStr);
+  }
+  try {
+    const r = await fetch(`/api/osrm/route/${coordsStr}?overview=full&geometries=geojson&steps=false&annotations=distance,duration`, {
+      headers: { Accept: 'application/json' },
+    });
+    if (!r.ok) return null;
+    const data = await r.json();
+    const ruta = data?.routes?.[0];
+    if (!ruta?.geometry) return null;
+    const ajusteCamion = ajustarDuracionCamionOsrm(ruta);
+    const legsAjustados = (ruta.legs || []).map((leg, idx) => ({
+      ...leg,
+      duration: ajusteCamion.legsDuracionSeg[idx] ?? leg.duration,
+    }));
+    const resultado = {
+      geometria: ruta.geometry,
+      distancia_km: Number((ruta.distance / 1000).toFixed(2)),
+      duracion_segundos: ajusteCamion.duracionSegundos,
+      velocidad_media_kmh: ajusteCamion.velocidadMediaKmh,
+      legs: legsAjustados,
+      fuente: data._fuente || 'OSRM',
+    };
+    cacheGeometriasOsrm.set(coordsStr, resultado);
+    return resultado;
+  } catch {
+    return null;
+  }
+}
+
+function aplicarCapaBaseMapa(mapa, tema) {
+  const L = window.L;
+  if (!L || !mapa) return;
+
+  const atribucionZentinel = 'Mapas, clima y EE. SS. ofrecidos por <strong>Zentinel Energy</strong>';
+  if (mapa.attributionControl && typeof mapa.attributionControl.setPrefix === 'function') {
+    mapa.attributionControl.setPrefix(false);
+  }
+
+  const esOscuro = tema === 'dark';
+  const zentinellUrl = 'https://zentinell-maps-worker.jnavarro-83.workers.dev/europe/es/{z}/{x}/{y}.mvt';
+
+  if (capaBaseLeaflet) {
+    try { mapa.removeLayer(capaBaseLeaflet); } catch {}
+    capaBaseLeaflet = null;
+  }
+
+  if (window.protomapsL && typeof window.protomapsL.leafletLayer === 'function') {
+    capaBaseLeaflet = window.protomapsL.leafletLayer({
+      url: zentinellUrl,
+      maxDataZoom: 15,
+      maxZoom: 18,
+      minZoom: 4,
+      lang: 'es',
+      flavor: esOscuro ? 'dark' : 'light',
+      attribution: atribucionZentinel,
+    }).addTo(mapa);
+  } else {
+    capaBaseLeaflet = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      maxZoom: 19,
+      minZoom: 4,
+      attribution: atribucionZentinel,
+    }).addTo(mapa);
+  }
+
+  const cont = document.getElementById('mapa-leaflet');
+  if (cont) {
+    cont.classList.toggle('map-dark-tiles', esOscuro && !window.protomapsL);
+  }
+}
+
+/**
+ * Interpola la coordenada exacta [lat, lon] a lo largo de la polilínea vial real (GeoJSON LineString)
+ * o, en su defecto, entre los hitos de la ruta, para una fracción 0..1 del recorrido.
+ */
+function interpolarEnPolilinea(geometriaGeoJson, hitos, fraccion) {
+  const f = Math.max(0, Math.min(1, Number(fraccion) || 0));
+  let pts = [];
+  if (geometriaGeoJson?.type === 'LineString' && Array.isArray(geometriaGeoJson.coordinates) && geometriaGeoJson.coordinates.length >= 2) {
+    pts = geometriaGeoJson.coordinates.map(([lon, lat]) => ({ lat: Number(lat), lon: Number(lon) }));
+  } else if (Array.isArray(hitos) && hitos.length >= 2) {
+    pts = hitos.map((h) => ({ lat: Number(h.lat), lon: Number(h.lon) }));
+  }
+  if (pts.length === 0) return { lat: 40.4168, lon: -3.7038 };
+  if (f <= 0) return pts[0];
+  if (f >= 1) return pts[pts.length - 1];
+
+  const acum = [0];
+  let total = 0;
+  for (let i = 1; i < pts.length; i++) {
+    total += calcularDistanciaHaversine(pts[i - 1], pts[i]);
+    acum.push(total);
+  }
+  if (total <= 0) return pts[0];
+
+  const objetivo = total * f;
+  for (let i = 1; i < acum.length; i++) {
+    if (acum[i] >= objetivo) {
+      const seg = Math.max(1e-9, acum[i] - acum[i - 1]);
+      const t = (objetivo - acum[i - 1]) / seg;
+      return {
+        lat: Number((pts[i - 1].lat + (pts[i].lat - pts[i - 1].lat) * t).toFixed(5)),
+        lon: Number((pts[i - 1].lon + (pts[i].lon - pts[i - 1].lon) * t).toFixed(5)),
+      };
+    }
+  }
+  return pts[pts.length - 1];
+}
+
+/**
+ * Calcula la estimación instantánea Tortuosity Engine sobre los hitos indicados.
+ */
+function formatearDesgloseTiempoRuta(condSeg, totalConPausaSeg) {
+  const cond = Math.max(0, Math.round(Number(condSeg || 0)));
+  const total = Math.max(cond, Math.round(Number(totalConPausaSeg || cond)));
+  const pausaSeg = total - cond;
+  if (pausaSeg > 0) {
+    return `Conducción: ${formatearDuracionTacografo(cond)} + Pausa ${formatearDuracionTacografo(pausaSeg)} = <strong>Total ruta: ${formatearDuracionTacografo(total)}</strong>`;
+  }
+  return `Conducción: ${formatearDuracionTacografo(cond)} (sin pausa) = <strong>Total ruta: ${formatearDuracionTacografo(total)}</strong>`;
+}
+
+function calcularTortuosityRuta(hitos) {
+  if (!Array.isArray(hitos) || hitos.length < 2) return null;
+  const t0 = performance.now();
+  let dist = 0;
+  let dur = 0;
+  for (let i = 1; i < hitos.length; i++) {
+    const est = TortuosityEngine.estimar(hitos[i - 1], hitos[i], { calibradoOsrm: true });
+    dist += Number(est.distanciaEstimadaKm || 0);
+    dur += Number(est.duracionEstimadaSegundos || 0);
+  }
+  const durRedondeada = Math.round(dur);
+  const planTaco = planificarTacografoRuta({
+    duracionConduccionSegundos: durRedondeada,
+    fechaSalida: new Date().toISOString(),
+    hitos,
+  });
+  return {
+    distancia_km: Number(dist.toFixed(2)),
+    duracion_segundos: durRedondeada,
+    duracion_con_tacografo_seg: planTaco.duracionTotalConTacografoSeg || durRedondeada,
+    pausas_45m: planTaco.pausas45mInsertadas || 0,
+    descansos_diarios: (planTaco.descansosDiarios11hInsertados || 0) + (planTaco.descansosDiarios9hInsertados || 0),
+    velocidad_media_kmh: durRedondeada > 0 ? Number((dist / (durRedondeada / 3600)).toFixed(1)) : 0,
+    latencia_ms: Number((performance.now() - t0).toFixed(2)),
+  };
+}
+
+/**
+ * Calcula las paradas obligatorias de tacógrafo (pausa 45 min cada máx. 4,5 h de conducción
+ * y descanso diario 11h) proyectadas exactamente sobre la polilínea de carretera.
+ */
+function calcularParadasTacografoEnMapa(hitos, osrm, duracionConduccionSeg, fechaSalidaIso) {
+  if (!duracionConduccionSeg || duracionConduccionSeg <= 0) return [];
+  const plan = planificarTacografoRuta({
+    duracionConduccionSegundos: duracionConduccionSeg,
+    fechaSalida: fechaSalidaIso || new Date().toISOString(),
+    hitos,
+  });
+
+  const paradas = [];
+  let condAcumSeg = 0;
+  for (const bloque of plan.bloques || []) {
+    if (bloque.tipo_actividad === 'CONDUCCION') {
+      condAcumSeg += Number(bloque.duracion_segundos || 0);
+    } else if (
+      bloque.tipo_actividad === 'PAUSA_45M' ||
+      bloque.tipo_actividad === 'DESCANSO_DIARIO_11H' ||
+      bloque.tipo_actividad === 'DESCANSO_DIARIO_9H'
+    ) {
+      const fraccion = Math.min(0.98, Math.max(0.02, condAcumSeg / duracionConduccionSeg));
+      const coord = interpolarEnPolilinea(osrm?.geometria, hitos, fraccion);
+      const kmAprox = Math.round((osrm?.distancia_km || 0) * fraccion);
+      const esPausa = bloque.tipo_actividad === 'PAUSA_45M';
+      paradas.push({
+        tipo: bloque.tipo_actividad,
+        etiquetaCorta: esPausa ? '⏸ 45m' : bloque.tipo_actividad === 'DESCANSO_DIARIO_9H' ? '🛏 9h' : '🛏 11h',
+        titulo: esPausa
+          ? 'Pausa obligatoria tacógrafo (45 min)'
+          : bloque.tipo_actividad === 'DESCANSO_DIARIO_9H'
+            ? 'Descanso diario reducido (9 h)'
+            : 'Descanso diario obligatorio (11 h)',
+        conduccionPrevia: formatearDuracionTacografo(condAcumSeg),
+        duracion: formatearDuracionTacografo(bloque.duracion_segundos),
+        inicio_utc: bloque.inicio_utc,
+        kmAprox,
+        lat: coord.lat,
+        lon: coord.lon,
+      });
+    }
+  }
+  return paradas;
+}
+
+/**
+ * Dada una duración de conducción acumulada (segundos), devuelve el instante ISO real
+ * teniendo en cuenta las pausas/descansos de tacógrafo ya insertados antes de ese punto.
+ */
+function calcularInstanteConTacografo(plan, segConduccion, salidaMs) {
+  const objetivo = Math.max(0, Number(segConduccion || 0));
+  if (!plan?.bloques?.length) {
+    return new Date(salidaMs + objetivo * 1000).toISOString();
+  }
+  let condAcum = 0;
+  for (const b of plan.bloques) {
+    const dur = Number(b.duracion_segundos || 0);
+    const iniMs = new Date(b.inicio_utc).getTime();
+    if (b.tipo_actividad === 'CONDUCCION') {
+      if (objetivo <= condAcum + dur) {
+        return new Date(iniMs + (objetivo - condAcum) * 1000).toISOString();
+      }
+      condAcum += dur;
+    }
+  }
+  return plan.fechaLlegadaConTacografoUtc || new Date(salidaMs + objetivo * 1000).toISOString();
+}
+
+/**
+ * Calcula amanecer y atardecer astronómicos (UTC) para una fecha y coordenadas dadas
+ * usando la aproximación solar estándar (precisión ±1–2 min en España).
+ */
+function calcularAmanecerAtardecer(fechaIso, lat, lon) {
+  const fecha = new Date(fechaIso || Date.now());
+  const latNum = Number(lat);
+  const lonNum = Number(lon);
+  if (Number.isNaN(fecha.getTime()) || !Number.isFinite(latNum) || !Number.isFinite(lonNum)) {
+    return null;
+  }
+
+  const rad = Math.PI / 180;
+  const startOfYearUtc = Date.UTC(fecha.getUTCFullYear(), 0, 1);
+  const dayStartUtc = Date.UTC(fecha.getUTCFullYear(), fecha.getUTCMonth(), fecha.getUTCDate());
+  const diaDelAnio = Math.floor((dayStartUtc - startOfYearUtc) / 86400000) + 1;
+
+  // Ángulo fraccional del año (gamma) en radianes
+  const gamma = ((2 * Math.PI) / 365) * (diaDelAnio - 1);
+  // Ecuación del tiempo (minutos)
+  const eqTime =
+    229.18 *
+    (0.000075 +
+      0.001868 * Math.cos(gamma) -
+      0.032077 * Math.sin(gamma) -
+      0.014615 * Math.cos(2 * gamma) -
+      0.040849 * Math.sin(2 * gamma));
+  // Declinación solar (radianes)
+  const decl =
+    0.006918 -
+    0.399912 * Math.cos(gamma) +
+    0.070257 * Math.sin(gamma) -
+    0.006758 * Math.cos(2 * gamma) +
+    0.000907 * Math.sin(2 * gamma) -
+    0.002697 * Math.cos(3 * gamma) +
+    0.00148 * Math.sin(3 * gamma);
+
+  const zenith = 90.833 * rad;
+  const cosHa =
+    Math.cos(zenith) / (Math.cos(latNum * rad) * Math.cos(decl)) -
+    Math.tan(latNum * rad) * Math.tan(decl);
+
+  if (cosHa > 1) return { esDeDia: false, amanecerIso: null, atardecerIso: null }; // Noche polar
+  if (cosHa < -1) return { esDeDia: true, amanecerIso: null, atardecerIso: null }; // Sol de medianoche
+
+  const haDeg = Math.acos(cosHa) / rad;
+  const amanecerMinUtc = 720 - 4 * (lonNum + haDeg) - eqTime;
+  const atardecerMinUtc = 720 - 4 * (lonNum - haDeg) - eqTime;
+
+  const amanecerMs = dayStartUtc + Math.round(amanecerMinUtc * 60000);
+  const atardecerMs = dayStartUtc + Math.round(atardecerMinUtc * 60000);
+  const ahoraMs = fecha.getTime();
+
+  return {
+    amanecerMs,
+    atardecerMs,
+    amanecerIso: new Date(amanecerMs).toISOString(),
+    atardecerIso: new Date(atardecerMs).toISOString(),
+    esDeDia: ahoraMs >= amanecerMs && ahoraMs < atardecerMs,
+  };
+}
+
+/**
+ * Determina si un evento meteorológico ocurre de noche usando, por orden de prioridad:
+ * 1) `es_de_dia` del Worker, 2) `amanecer`/`atardecer` diarios del Worker,
+ * 3) cálculo astronómico real por fecha + lat/lon.
+ */
+function obtenerInfoSolarClima(w = {}) {
+  const fechaRef = w.hora_paso_iso || w.eta_estimada || w.hora_pronostico || new Date().toISOString();
+  const calc =
+    w.lat != null && w.lon != null ? calcularAmanecerAtardecer(fechaRef, w.lat, w.lon) : null;
+
+  let esDeNoche = false;
+  if (w.es_de_dia === 0 || w.es_de_dia === 1) {
+    esDeNoche = w.es_de_dia === 0;
+  } else if (w.amanecer && w.atardecer) {
+    const parseIso = (s) => new Date(/(?:Z|[+-]\d{2}:\d{2})$/i.test(String(s)) ? String(s) : `${s}Z`).getTime();
+    const refMs = new Date(fechaRef).getTime();
+    const aMs = parseIso(w.amanecer);
+    const bMs = parseIso(w.atardecer);
+    if (!Number.isNaN(refMs) && !Number.isNaN(aMs) && !Number.isNaN(bMs)) {
+      esDeNoche = refMs < aMs || refMs >= bMs;
+    } else if (calc) {
+      esDeNoche = !calc.esDeDia;
+    }
+  } else if (calc) {
+    esDeNoche = !calc.esDeDia;
+  }
+
+  const normalizarIsoUtc = (s) => {
+    if (!s) return null;
+    const str = String(s);
+    return /(?:Z|[+-]\d{2}:\d{2})$/i.test(str) ? str : `${str}Z`;
+  };
+
+  return {
+    esDeNoche,
+    amanecerIso: normalizarIsoUtc(w.amanecer) || calc?.amanecerIso || null,
+    atardecerIso: normalizarIsoUtc(w.atardecer) || calc?.atardecerIso || null,
+  };
+}
+
+/**
+ * Devuelve un icono representativo según código WMO, niebla, nieve, precipitación,
+ * nubosidad y si es de día o de noche en esa fecha/coordenada exacta.
+ */
+function obtenerIconoClima(w = {}) {
+  const code = Number(w.codigo_wmo ?? -1);
+  const niebla = Number(w.niebla ?? 0) === 1;
+  const probNieve = Number(w.prob_nieve ?? 0);
+  const precip = Number(w.precipitacion_mm ?? w.lluvia_mm ?? 0);
+  const nubosidad = w.nubosidad != null ? Number(w.nubosidad) : null;
+  const { esDeNoche } = obtenerInfoSolarClima(w);
+
+  if ([95, 96, 99].includes(code)) return '⛈️';
+  if ([71, 73, 75, 77, 85, 86].includes(code) || probNieve >= 55) return '❄️';
+  if (niebla || code === 45 || code === 48) return '🌫️';
+  if ([63, 65, 67, 81, 82].includes(code) || precip >= 4) return '🌧️';
+  if ([51, 53, 55, 56, 57, 61, 66, 80].includes(code) || precip > 0.1) {
+    return esDeNoche ? '🌧️' : '🌦️';
+  }
+  if (code === 3 || (nubosidad != null && nubosidad >= 80)) return '☁️';
+  if (code === 2 || (nubosidad != null && nubosidad >= 35)) {
+    return esDeNoche ? '☁️' : '⛅';
+  }
+  if (code === 1) return esDeNoche ? '🌙' : '🌤️';
+  return esDeNoche ? '🌙' : '☀️';
+}
+
+/**
+ * Explica los motivos exactos de la severidad meteorológica en texto breve.
+ */
+function obtenerMotivoAlertaClima(w = {}) {
+  const razones = [];
+  const temp = Number(w.temperatura ?? 15);
+  const viento = Number(w.viento_kmh ?? 0);
+  const rachas = Number(w.rachas_viento_kmh ?? 0);
+  const precip = Number(w.precipitacion_mm ?? w.lluvia_mm ?? 0);
+  const probNieve = Number(w.prob_nieve ?? 0);
+  const niebla = Number(w.niebla ?? 0) === 1;
+  const vis = w.visibilidad_m != null ? Number(w.visibilidad_m) : null;
+
+  if (probNieve >= 40) razones.push(`Prob. nieve ${probNieve}%`);
+  if (niebla) razones.push(vis != null && vis < 1500 ? `Niebla (vis. ${vis} m)` : 'Niebla');
+  if (temp <= 0) razones.push(`Helada (${temp.toFixed(1)} °C)`);
+  else if (temp <= 3) razones.push(`Frío / riesgo helada (${temp.toFixed(1)} °C)`);
+  if (viento >= 35) razones.push(`Viento fuerte (${viento.toFixed(0)} km/h)`);
+  else if (rachas >= 45) razones.push(`Rachas ${rachas.toFixed(0)} km/h`);
+  if (precip >= 4) razones.push(`Lluvia ${precip.toFixed(1)} mm`);
+
+  if (razones.length > 0) return razones.join(' · ');
+  if (w.descripcion_tiempo) return w.descripcion_tiempo;
+  return descripcionNivel(w.nivel_alerta || 'VERDE');
+}
+
+function construirHtmlHudEvento(ev) {
+  if (!ev) return '';
+  const claseAlerta = ev.tipo === 'clima' && ev.alerta ? esc(ev.alerta) : 'VERDE';
+  const pillClase =
+    ev.tipo === 'clima' ? esc(ev.alerta || 'VERDE') : ev.tipo === 'tacografo' ? 'AMARILLO' : 'INFO';
+  const kvs = Array.isArray(ev.metricas) ? ev.metricas : [];
+  return `
+    <div class="hud-head">
+      <div class="hud-title"><span>${esc(ev.icono || '📍')}</span><span>${esc(ev.titulo)}</span></div>
+      <button type="button" class="hud-close" id="btn-hud-close" title="Cerrar">×</button>
+    </div>
+    <div class="hud-sub">${esc(ev.subtitulo || ev.detalle || '')}</div>
+    ${ev.badge ? `<span class="pill ${pillClase}">${esc(ev.badge)}</span>` : ''}
+    ${
+      kvs.length > 0
+        ? `<div class="hud-grid">
+            ${kvs
+              .map(
+                (kv) => `<div class="hud-kv"><span>${esc(kv.label)}</span><strong>${esc(kv.value)}</strong></div>`
+              )
+              .join('')}
+          </div>`
+        : ''
+    }
+    ${
+      ev.motivo
+        ? `<div class="hud-reason ${claseAlerta}">${esc(ev.motivo)}</div>`
+        : ''
+    }
+  `;
+}
+
+function mostrarHudEnMapa(ev) {
+  const hud = document.getElementById('map-hito-hud');
+  if (!hud || !ev) return;
+  hud.innerHTML = construirHtmlHudEvento(ev);
+  hud.classList.remove('hidden');
+  const btnClose = document.getElementById('btn-hud-close');
+  if (btnClose) {
+    btnClose.addEventListener('click', (e) => {
+      e.stopPropagation();
+      hud.classList.add('hidden');
+    });
+  }
+}
+
+function activarHitoDesdeMapa(claveMapa) {
+  const ev = hitosTimelineActual.find((item) => item.claveMapa === claveMapa);
+  if (!ev) return;
+  const contHitosTimeline = document.getElementById('taco-paradas-box');
+  if (contHitosTimeline) {
+    contHitosTimeline.querySelectorAll('.rt-item.is-active').forEach((el) => el.classList.remove('is-active'));
+    const idxEv = hitosTimelineActual.indexOf(ev);
+    const card = contHitosTimeline.querySelector(`[data-hito-idx="${idxEv}"]`);
+    if (card) {
+      card.classList.add('is-active');
+      if (typeof card.scrollIntoView === 'function') {
+        card.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      }
+    }
+  }
+  mostrarHudEnMapa(ev);
+  if (mapaLeafletInstancia) {
+    mapaLeafletInstancia.closePopup();
+    const lat = Number(ev.lat);
+    const lon = Number(ev.lon);
+    if (Number.isFinite(lat) && Number.isFinite(lon)) {
+      mapaLeafletInstancia.flyTo([lat, lon], 10, { duration: 0.65 });
+    }
+  }
+}
+
+function enfocarHitoEnMapa(ev) {
+  if (!ev) return;
+  mostrarHudEnMapa(ev);
+  if (!mapaLeafletInstancia) return;
+  mapaLeafletInstancia.closePopup();
+  const lat = Number(ev.lat);
+  const lon = Number(ev.lon);
+  if (Number.isFinite(lat) && Number.isFinite(lon)) {
+    mapaLeafletInstancia.flyTo([lat, lon], 10, { duration: 0.65 });
+  }
+}
+
+/**
+ * Construye la lista cronológica de hitos de la ruta:
+ * comienzo, paradas intermedias, paradas obligatorias de tacógrafo, eventos de clima y fin de ruta.
+ */
+function construirHitosDeRuta({
+  hitos = [],
+  paradasTacografo = [],
+  clima2h = [],
+  fechaSalidaIso = null,
+  duracionConduccionSeg = 0,
+  distanciaKm = 0,
+} = {}) {
+  const salidaIso = fechaSalidaIso || hitos[0]?.eta_estimada || new Date().toISOString();
+  const salidaMs = new Date(salidaIso).getTime();
+  const durSeg = Math.max(0, Number(duracionConduccionSeg || 0));
+  const distTotal = Math.round(Number(distanciaKm || 0));
+
+  const plan =
+    durSeg > 0
+      ? planificarTacografoRuta({
+          duracionConduccionSegundos: durSeg,
+          fechaSalida: salidaIso,
+          hitos,
+        })
+      : null;
+
+  const eventos = [];
+
+  // 1. Comienzo de la ruta
+  if (hitos.length > 0) {
+    const h0 = hitos[0];
+    eventos.push({
+      tipo: 'inicio',
+      icono: '🟢',
+      claveMapa: 'hito-0',
+      lat: Number(h0.lat),
+      lon: Number(h0.lon),
+      prioridad: 0,
+      tsMs: salidaMs,
+      titulo: 'Comienzo de la ruta',
+      badge: 'SALIDA',
+      subtitulo: `${h0.poblacion || 'Origen'} · ${formatearFechaHoraLocalYUtc(salidaIso)}`,
+      detalle: `${h0.poblacion || 'Origen'} · Km 0 · Salida: ${formatearHoraLocalYUtc(salidaIso)}`,
+      metricas: [
+        { label: 'Lugar', value: h0.poblacion || 'Origen' },
+        { label: 'Km', value: '0 km' },
+        { label: 'Salida', value: formatearHoraLocalYUtc(salidaIso) },
+        { label: 'Coordenadas', value: `${Number(h0.lat).toFixed(3)}, ${Number(h0.lon).toFixed(3)}` },
+      ],
+    });
+  }
+
+  // 2. Paradas intermedias definidas por el usuario
+  if (hitos.length > 2) {
+    for (let i = 1; i < hitos.length - 1; i++) {
+      const h = hitos[i];
+      const frac = i / (hitos.length - 1);
+      const kmAprox = Math.round(distTotal * frac);
+      const horaParada = calcularInstanteConTacografo(plan, Math.round(durSeg * frac), salidaMs);
+      eventos.push({
+        tipo: 'parada',
+        icono: '📍',
+        claveMapa: `hito-${i}`,
+        lat: Number(h.lat),
+        lon: Number(h.lon),
+        prioridad: 2,
+        tsMs: new Date(horaParada).getTime(),
+        titulo: `Parada intermedia · ${h.poblacion || `Parada ${i}`}`,
+        badge: h.tiempo_estancia_min ? `${h.tiempo_estancia_min} min` : 'PARADA',
+        subtitulo: `Estancia prevista · ${formatearFechaHoraLocalYUtc(horaParada)}`,
+        detalle: `Km aprox. ${kmAprox} km · Paso: ${formatearHoraLocalYUtc(horaParada)}`,
+        metricas: [
+          { label: 'Lugar', value: h.poblacion || `Parada ${i}` },
+          { label: 'Km aprox.', value: `${kmAprox} km` },
+          { label: 'Paso estimado', value: formatearHoraLocalYUtc(horaParada) },
+          { label: 'Estancia', value: `${h.tiempo_estancia_min || 0} min` },
+        ],
+      });
+    }
+  }
+
+  // 3. Paradas obligatorias de tacógrafo
+  (paradasTacografo || []).forEach((p, idx) => {
+    const tsMs = new Date(p.inicio_utc).getTime();
+    const esPausa = p.tipo === 'PAUSA_45M';
+    eventos.push({
+      tipo: 'tacografo',
+      icono: esPausa ? '⏸️' : '🛏️',
+      claveMapa: `taco-${idx}`,
+      lat: Number(p.lat),
+      lon: Number(p.lon),
+      prioridad: 2,
+      tsMs: Number.isNaN(tsMs) ? salidaMs : tsMs,
+      titulo: p.titulo,
+      badge: p.duracion || null,
+      subtitulo: `Reglamento CE 561/2006 · ${formatearFechaHoraLocalYUtc(p.inicio_utc)}`,
+      detalle: `Tras ${p.conduccionPrevia} · Km aprox. ${p.kmAprox} km · Inicio: ${formatearHoraLocalYUtc(p.inicio_utc)}`,
+      metricas: [
+        { label: 'Conducción previa', value: p.conduccionPrevia },
+        { label: 'Duración pausa', value: p.duracion || '—' },
+        { label: 'Km aprox.', value: `${p.kmAprox} km` },
+        { label: 'Inicio', value: formatearHoraLocalYUtc(p.inicio_utc) },
+      ],
+      motivo: esPausa ? 'Pausa obligatoria tras máximo 4h 30m de conducción.' : 'Descanso diario reglamentario.',
+    });
+  });
+
+  // 4. Eventos de clima cada 2 h de conducción (con datos enriquecidos del Cloudflare Worker)
+  (clima2h || []).forEach((c, idx) => {
+    const seg = Math.round(Number(c.horas || 0) * 3600);
+    const horaClima = calcularInstanteConTacografo(plan, seg, salidaMs);
+    const tsMs = new Date(horaClima).getTime();
+    const esFinal = c.indice != null && c.indice === (clima2h.length - 1) && c.horas > 0;
+    const infoSolar = obtenerInfoSolarClima({ ...c, hora_paso_iso: horaClima });
+    const icono = obtenerIconoClima({ ...c, hora_paso_iso: horaClima });
+    const precip = Number(c.precipitacion_mm ?? c.lluvia_mm ?? 0);
+    const rachas = Number(c.rachas_viento_kmh ?? c.viento_kmh ?? 0);
+    const motivo = c.motivo_alerta || obtenerMotivoAlertaClima(c);
+    const tags = [];
+    if (c.descripcion_tiempo) tags.push(c.descripcion_tiempo);
+    tags.push(infoSolar.esDeNoche ? 'Noche' : 'Día');
+    if (c.humedad_relativa != null) tags.push(`Hum. ${c.humedad_relativa}%`);
+    if (precip > 0 || (c.prob_precipitacion ?? 0) > 0) {
+      tags.push(`Lluvia ${precip.toFixed(1)} mm (${c.prob_precipitacion ?? 0}%)`);
+    }
+    if ((c.prob_nieve ?? 0) > 0) tags.push(`Nieve ${c.prob_nieve}%`);
+    if (Number(c.niebla) === 1) tags.push('Niebla');
+    if (rachas > Number(c.viento_kmh ?? 0) + 5) tags.push(`Rachas ${rachas.toFixed(0)} km/h`);
+    if (c.visibilidad_m != null && c.visibilidad_m < 5000) tags.push(`Vis. ${c.visibilidad_m} m`);
+    if (c.calidad_aire?.european_aqi != null) tags.push(`AQI ${c.calidad_aire.european_aqi}`);
+
+    const metricas = [
+      { label: 'Temperatura', value: `${Number(c.temperatura).toFixed(1)} °C` },
+      { label: 'Viento / Rachas', value: `${Number(c.viento_kmh).toFixed(0)} / ${rachas.toFixed(0)} km/h` },
+      { label: 'Precipitación', value: `${precip.toFixed(1)} mm (${c.prob_precipitacion ?? 0}%)` },
+      { label: 'Prob. Nieve', value: `${c.prob_nieve ?? 0}%` },
+    ];
+    if (c.humedad_relativa != null) metricas.push({ label: 'Humedad', value: `${c.humedad_relativa}%` });
+    if (c.nubosidad != null) metricas.push({ label: 'Nubosidad', value: `${c.nubosidad}%` });
+    if (c.visibilidad_m != null) {
+      metricas.push({
+        label: 'Visibilidad',
+        value: c.visibilidad_m >= 1000 ? `${(c.visibilidad_m / 1000).toFixed(1)} km` : `${c.visibilidad_m} m`,
+      });
+    }
+    if (c.calidad_aire?.european_aqi != null) {
+      metricas.push({
+        label: 'Calidad aire (AQI)',
+        value: `${c.calidad_aire.european_aqi}${c.calidad_aire.pm2_5 != null ? ` · PM2.5 ${c.calidad_aire.pm2_5}` : ''}`,
+      });
+    }
+    if (infoSolar.amanecerIso && infoSolar.atardecerIso) {
+      metricas.push({
+        label: 'Amanecer / Atardecer',
+        value: `${formatearHoraLocalYUtc(infoSolar.amanecerIso).slice(0, 5)} / ${formatearHoraLocalYUtc(infoSolar.atardecerIso).slice(0, 5)}`,
+      });
+    }
+
+    eventos.push({
+      tipo: 'clima',
+      icono,
+      alerta: c.nivel_alerta || 'VERDE',
+      claveMapa: `clima-${c.indice ?? idx}`,
+      lat: Number(c.lat),
+      lon: Number(c.lon),
+      prioridad: c.horas === 0 ? 1 : esFinal ? 3 : 2,
+      tsMs: Number.isNaN(tsMs) ? salidaMs : tsMs,
+      titulo: `Clima · ${c.etiqueta}`,
+      badge: c.nivel_alerta || 'VERDE',
+      subtitulo: `${c.descripcion_tiempo || 'Previsión'} · ${formatearFechaHoraLocalYUtc(horaClima)}`,
+      detalle: `${Number(c.temperatura).toFixed(1)} °C · Viento ${Number(c.viento_kmh).toFixed(0)} km/h · Paso: ${formatearHoraLocalYUtc(horaClima)}`,
+      tags,
+      motivo: `${c.nivel_alerta === 'VERDE' ? 'OK' : 'Motivo alerta'}: ${motivo}`,
+      metricas,
+    });
+  });
+
+  // 5. Fin de la ruta
+  if (hitos.length > 1) {
+    const hFin = hitos[hitos.length - 1];
+    const llegadaIso =
+      plan?.fechaLlegadaConTacografoUtc || new Date(salidaMs + durSeg * 1000).toISOString();
+    const totalSeg = plan?.duracionTotalConTacografoSeg ?? durSeg;
+    eventos.push({
+      tipo: 'fin',
+      icono: '🏁',
+      claveMapa: `hito-${hitos.length - 1}`,
+      lat: Number(hFin.lat),
+      lon: Number(hFin.lon),
+      prioridad: 4,
+      tsMs: new Date(llegadaIso).getTime(),
+      titulo: 'Fin de la ruta (llegada estimada)',
+      badge: 'LLEGADA',
+      subtitulo: `${hFin.poblacion || 'Destino'} · ${formatearFechaHoraLocalYUtc(llegadaIso)}`,
+      detalle: `${hFin.poblacion || 'Destino'} · ${distTotal} km · Duración total: ${formatearDuracionTacografo(totalSeg)} · Llegada: ${formatearHoraLocalYUtc(llegadaIso)}`,
+      metricas: [
+        { label: 'Destino', value: hFin.poblacion || 'Destino' },
+        { label: 'Distancia total', value: `${distTotal} km` },
+        { label: 'Duración total', value: formatearDuracionTacografo(totalSeg) },
+        { label: 'Llegada', value: formatearHoraLocalYUtc(llegadaIso) },
+      ],
+    });
+  }
+
+  eventos.sort((a, b) => a.tsMs - b.tsMs || a.prioridad - b.prioridad);
+  return eventos;
+}
+
+/**
+ * Renderiza el HTML de la línea temporal de hitos de la ruta.
+ */
+function renderHitosDeRuta(eventos = []) {
+  hitosTimelineActual = Array.isArray(eventos) ? eventos : [];
+  if (!eventos || eventos.length === 0) {
+    return '<div class="alert" style="margin:0;">Calcula o selecciona una ruta para ver sus hitos.</div>';
+  }
+  return `
+    <div class="route-timeline">
+      ${eventos
+        .map((ev, idx) => {
+          const claseAlerta = ev.tipo === 'clima' && ev.alerta ? ` ${esc(ev.alerta)}` : '';
+          const clasePill =
+            ev.tipo === 'clima'
+              ? esc(ev.alerta || 'VERDE')
+              : ev.tipo === 'tacografo'
+                ? 'AMARILLO'
+                : 'INFO';
+          const tagsHtml =
+            Array.isArray(ev.tags) && ev.tags.length > 0
+              ? `<div class="rt-tags">${ev.tags.map((t) => `<span class="rt-tag">${esc(t)}</span>`).join('')}</div>`
+              : '';
+          const motivoHtml =
+            ev.tipo === 'clima' && ev.motivo
+              ? `<div class="rt-motivo">${esc(ev.motivo)}</div>`
+              : '';
+          return `<div class="rt-item clickable ${esc(ev.tipo)}${claseAlerta}" data-hito-idx="${idx}" title="Pulsa para hacer zoom y ver HUD en el mapa">
+            <div class="rt-icon">${esc(ev.icono || '•')}</div>
+            <div>
+              <div class="rt-head">
+                <strong>${esc(ev.titulo)}</strong>
+                ${ev.badge ? `<span class="pill ${clasePill}">${esc(ev.badge)}</span>` : ''}
+              </div>
+              <div class="rt-meta">${esc(ev.detalle)}</div>
+              ${tagsHtml}
+              ${motivoHtml}
+            </div>
+          </div>`;
+        })
+        .join('')}
+    </div>
+  `;
+}
+
+/**
+ * Formatea una fecha ISO mostrando la hora local del sistema y la hora UTC entre paréntesis.
+ * Ejemplo: `18:10 (17:10 UTC)`
+ */
+function formatearHoraLocalYUtc(isoString) {
+  if (!isoString) return '—';
+  const fecha = new Date(isoString);
+  if (Number.isNaN(fecha.getTime())) return String(isoString);
+  const hhLocal = String(fecha.getHours()).padStart(2, '0');
+  const mmLocal = String(fecha.getMinutes()).padStart(2, '0');
+  const hhUtc = String(fecha.getUTCHours()).padStart(2, '0');
+  const mmUtc = String(fecha.getUTCMinutes()).padStart(2, '0');
+  return `${hhLocal}:${mmLocal} (${hhUtc}:${mmUtc} UTC)`;
+}
+
+/**
+ * Formatea fecha y hora ISO con la hora local del sistema y la hora UTC entre paréntesis.
+ * Ejemplo: `2026-12-22 18:10 (17:10 UTC)`
+ */
+function formatearFechaHoraLocalYUtc(isoString) {
+  if (!isoString) return '—';
+  const fecha = new Date(isoString);
+  if (Number.isNaN(fecha.getTime())) return String(isoString);
+  const y = fecha.getFullYear();
+  const m = String(fecha.getMonth() + 1).padStart(2, '0');
+  const d = String(fecha.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d} ${formatearHoraLocalYUtc(isoString)}`;
+}
+
+/**
+ * Genera puntos de consulta meteorológica cada 2 horas de conducción a lo largo de la carretera real
+ * (0h salida, 2h, 4h, 6h, ... y destino) y consulta el servicio meteorológico en paralelo.
+ */
+async function consultarClimaCada2Horas(hitos, osrm, duracionConduccionSeg, fechaSalidaIso, { forzarRed = false } = {}) {
+  if (!Array.isArray(hitos) || hitos.length < 2) return [];
+  const durTotal = Math.max(3600, Number(duracionConduccionSeg || osrm?.duracion_segundos || 7200));
+  const salidaMs = new Date(fechaSalidaIso || Date.now()).getTime();
+  const pasoSeg = 2 * 3600; // cada 2 horas de conducción
+
+  const marcasSeg = [0];
+  for (let s = pasoSeg; s < durTotal - 900; s += pasoSeg) {
+    marcasSeg.push(s);
+  }
+  marcasSeg.push(durTotal);
+
+  const puntosMuestra = marcasSeg.map((seg, idx) => {
+    const fraccion = durTotal > 0 ? seg / durTotal : 0;
+    const coord = interpolarEnPolilinea(osrm?.geometria, hitos, fraccion);
+    const horas = Number((seg / 3600).toFixed(1));
+    const etaIso = new Date(salidaMs + seg * 1000).toISOString();
+    const etiqueta =
+      idx === 0
+        ? `0h · ${hitos[0].poblacion || 'Origen'}`
+        : idx === marcasSeg.length - 1
+          ? `${horas}h · ${hitos[hitos.length - 1].poblacion || 'Destino'}`
+          : `${horas}h en ruta (km ${Math.round((osrm?.distancia_km || 0) * fraccion)})`;
+    return {
+      indice: idx,
+      horas,
+      etiqueta,
+      lat: coord.lat,
+      lon: coord.lon,
+      eta_estimada: etaIso,
+    };
+  });
+
+  const resultados = await Promise.all(
+    puntosMuestra.map(async (p) => {
+      try {
+        const res = await climaCliente.obtenerPrevisionPorHito(p, { forzarRed });
+        const nivel = res.nivel_alerta || clasificarSeveridadSimple(res);
+        const precip = Number(res.precipitacion_mm ?? res.lluvia_mm ?? 0);
+        const objetoClima = {
+          ...p,
+          ...res,
+          temperatura: Number(res.temperatura ?? 12),
+          viento_kmh: Number(res.viento_kmh ?? 10),
+          rachas_viento_kmh: Number(res.rachas_viento_kmh ?? res.viento_kmh ?? 10),
+          precipitacion_mm: precip,
+          lluvia_mm: precip,
+          prob_precipitacion: Number(res.prob_precipitacion ?? 0),
+          prob_nieve: Number(res.prob_nieve ?? 0),
+          nieve_cm: Number(res.nieve_cm ?? 0),
+          niebla: Number(res.niebla ?? 0),
+          codigo_wmo: res.codigo_wmo ?? null,
+          humedad_relativa: res.humedad_relativa ?? null,
+          punto_rocio: res.punto_rocio ?? null,
+          nubosidad: res.nubosidad ?? null,
+          visibilidad_m: res.visibilidad_m ?? null,
+          descripcion_tiempo: res.descripcion_tiempo || null,
+          calidad_aire: res.calidad_aire || null,
+          celda_clima: res.celda_clima || null,
+          nivel_alerta: nivel,
+        };
+        objetoClima.icono = obtenerIconoClima(objetoClima);
+        objetoClima.motivo_alerta = obtenerMotivoAlertaClima(objetoClima);
+        objetoClima.descripcion_alerta =
+          res.descripcion_alerta || objetoClima.motivo_alerta || descripcionNivel(nivel);
+        return objetoClima;
+      } catch {
+        const nivel = p.lat > 40.8 ? 'AMARILLO' : 'VERDE';
+        const fallbackClima = {
+          ...p,
+          temperatura: p.lat > 40.8 ? 2.1 : 13.5,
+          viento_kmh: p.lat > 40.8 ? 34 : 11,
+          rachas_viento_kmh: p.lat > 40.8 ? 48 : 16,
+          precipitacion_mm: 0,
+          lluvia_mm: 0,
+          prob_precipitacion: 0,
+          prob_nieve: 0,
+          nieve_cm: 0,
+          niebla: p.lat > 40.8 ? 1 : 0,
+          descripcion_tiempo: p.lat > 40.8 ? 'Niebla / ambiente frío' : 'Mayormente despejado',
+          nivel_alerta: nivel,
+          motivo_alerta:
+            nivel === 'AMARILLO'
+              ? 'Estimación local: frío/niebla en puerto'
+              : 'Condiciones favorables',
+          descripcion_alerta:
+            nivel === 'AMARILLO' ? 'Precaución por frío/niebla en puerto' : 'Condiciones favorables',
+        };
+        fallbackClima.icono = obtenerIconoClima(fallbackClima);
+        return fallbackClima;
+      }
+    })
+  );
+
+  return resultados;
+}
+
+function clasificarSeveridadSimple(c) {
+  const temp = Number(c.temperatura ?? 15);
+  const viento = Number(c.viento_kmh ?? 0);
+  const rachas = Number(c.rachas_viento_kmh ?? 0);
+  const nieve = Number(c.nieve_cm ?? 0);
+  const probNieve = Number(c.prob_nieve ?? 0);
+  const lluvia = Number(c.precipitacion_mm ?? c.lluvia_mm ?? 0);
+  if (nieve >= 5 || probNieve >= 85 || viento >= 75 || rachas >= 95 || lluvia >= 25 || temp <= -4) return 'ROJO';
+  if (nieve >= 1 || probNieve >= 60 || viento >= 55 || rachas >= 75 || lluvia >= 12 || temp <= 0) return 'NARANJA';
+  if (viento >= 35 || rachas >= 45 || lluvia >= 4 || temp <= 3 || Number(c.niebla) === 1) return 'AMARILLO';
+  return 'VERDE';
+}
+
+function descripcionNivel(nivel) {
+  if (nivel === 'ROJO') return 'Alerta severa en carretera';
+  if (nivel === 'NARANJA') return 'Fenómeno adverso en tramo';
+  if (nivel === 'AMARILLO') return 'Precaución meteorológica';
+  return 'Condiciones favorables';
+}
+
+async function montarYActualizarMapaReal({
+  hitos = [],
+  osrm = null,
+  clima2h = [],
+  paradasTacografo = [],
+  esConfirmada = true,
+} = {}) {
+  const L = window.L;
+  const contMapa = document.getElementById('mapa-leaflet');
+  if (!L || !contMapa) return null;
+
+  if (mapaLeafletInstancia) {
+    mapaLeafletInstancia.remove();
+    mapaLeafletInstancia = null;
+    capaBaseLeaflet = null;
+    renderizadorCapasRuta = null;
+    grupoCapasExtraMapa = null;
+  }
+
+  mapaLeafletInstancia = L.map(contMapa, {
+    center: [40.4168, -3.7038],
+    zoom: 6,
+    zoomControl: true,
+  });
+
+  aplicarCapaBaseMapa(mapaLeafletInstancia, temaMapa);
+
+  renderizadorCapasRuta = new RouteLayerRenderer({
+    mapa: mapaLeafletInstancia,
+    leaflet: L,
+  });
+  grupoCapasExtraMapa = L.layerGroup().addTo(mapaLeafletInstancia);
+  marcadoresPorClaveMapa = new Map();
+
+  let infoOsrm = osrm;
+  if (!infoOsrm && hitos.length >= 2) {
+    infoOsrm = await consultarRutaVialReal(hitos);
+  }
+
+  if (infoOsrm?.geometria) {
+    renderizadorCapasRuta.renderizarRutaOsrm(infoOsrm.geometria, {
+      estilo: esConfirmada ? 'confirmada' : 'preview',
+      ajustarVista: true,
+    });
+  } else if (hitos.length >= 2) {
+    renderizadorCapasRuta.renderizarPrevisualizacion(
+      hitos.map((h) => ({ lat: Number(h.lat), lon: Number(h.lon) }))
+    );
+  }
+
+  // Marcadores de origen, parada intermedia y destino
+  const marcadoresHitos = hitos.map((h, idx) => ({
+    id: `hito-${h.id_hito || idx}`,
+    lat: Number(h.lat),
+    lon: Number(h.lon),
+    orden: h.orden || idx + 1,
+    tipo: idx === 0 ? 'origen' : idx === hitos.length - 1 ? 'destino' : 'hito',
+    titulo: h.poblacion || `Parada ${idx + 1}`,
+    eta: h.eta_estimada ? formatearFechaHoraLocalYUtc(h.eta_estimada) : '',
+    sinPopup: true,
+    onClick: () => activarHitoDesdeMapa(`hito-${idx}`),
+  }));
+  renderizadorCapasRuta.actualizarMarcadores('hitos', marcadoresHitos, { sinPopup: true });
+
+  // Marcadores de clima cada 2 horas de conducción directamente sobre el corredor vial
+  (clima2h || []).forEach((c, idx) => {
+    const clave = `clima-${c.indice ?? idx}`;
+    const icono = c.icono || obtenerIconoClima(c);
+    const icon = L.divIcon({
+      className: 'tt-custom-icon',
+      html: `<div class="weather-2h-pin ${esc(c.nivel_alerta)}">${esc(icono)} ${c.horas}h · ${Number(c.temperatura).toFixed(0)}°C</div>`,
+      iconSize: [96, 22],
+      iconAnchor: [48, 11],
+    });
+    const m = L.marker([c.lat, c.lon + 0.14], { icon });
+    m.on('click', () => activarHitoDesdeMapa(clave));
+    grupoCapasExtraMapa.addLayer(m);
+    marcadoresPorClaveMapa.set(clave, m);
+  });
+
+  // Marcadores de paradas obligatorias de tacógrafo (máx. 4,5 h de conducción) sobre la carretera
+  (paradasTacografo || []).forEach((p, idx) => {
+    const clave = `taco-${idx}`;
+    const icon = L.divIcon({
+      className: 'tt-custom-icon',
+      html: `<div class="tacho-stop-badge">${esc(p.etiquetaCorta)} · ${esc(p.conduccionPrevia)}</div>`,
+      iconSize: [110, 24],
+      iconAnchor: [55, 12],
+    });
+    const m = L.marker([p.lat, p.lon - 0.14], { icon });
+    m.on('click', () => activarHitoDesdeMapa(clave));
+    grupoCapasExtraMapa.addLayer(m);
+    marcadoresPorClaveMapa.set(clave, m);
+  });
+
+  setTimeout(() => {
+    if (mapaLeafletInstancia) {
+      mapaLeafletInstancia.invalidateSize();
+      if (hitos.length >= 2) {
+        const bounds = L.latLngBounds(hitos.map((h) => [Number(h.lat), Number(h.lon)]));
+        mapaLeafletInstancia.fitBounds(bounds, { padding: [44, 44] });
+      }
+    }
+  }, 120);
+
+  return infoOsrm;
+}
+
+async function auditarConsultaRuta(origenTxt, paradaTxt, destinoTxt, vehTxt, analisis, modo = 'CALCULO') {
+  try {
+    await registrarIncidenciaAuditoria(
+      db,
+      {
+        tipo_incidencia: 'CONSULTA_RUTA',
+        entidad: 'ruta',
+        accion: 'INSERT',
+        resultado: 'EXITO',
+        motivo: modo === 'GUARDADO' ? 'RUTA_GUARDADA_Y_CONSULTADA' : 'CONSULTA_CALCULO_RUTA',
+        ip_publica: ipPublicaCliente,
+        datos_introducidos: {
+          origen: origenTxt,
+          parada: paradaTxt || '(directa)',
+          destino: destinoTxt,
+          vehiculo: vehTxt || '—',
+          tortuosity_km: analisis?.tortuosity?.distancia_km ?? null,
+          vial_km: analisis?.osrm?.distancia_km ?? null,
+          duracion_vial: analisis?.osrm ? formatearDuracionTacografo(analisis.osrm.duracion_segundos) : null,
+          puntos_clima_2h: analisis?.clima2h?.length ?? 0,
+          paradas_tacografo_4h30: analisis?.paradasTacografo?.length ?? 0,
+        },
+      },
+      sesionActual
+    );
+  } catch {}
+}
+
+async function analizarCorredorCompleto(hitos, fechaSalidaIso, { forzarRed = false } = {}) {
+  const salidaIso = fechaSalidaIso || new Date().toISOString();
+  const tortuosity = calcularTortuosityRuta(hitos);
+  const osrm = await consultarRutaVialReal(hitos);
+  const durReal = osrm?.duracion_segundos || tortuosity?.duracion_segundos || 0;
+  const paradasTacografo = calcularParadasTacografoEnMapa(hitos, osrm, durReal, salidaIso);
+  const clima2h = await consultarClimaCada2Horas(hitos, osrm, durReal, salidaIso, { forzarRed });
+  return { hitos, tortuosity, osrm, paradasTacografo, clima2h, fechaSalida: salidaIso };
+}
+
+async function renderVistaRutasClima(cont) {
+  const [rutas, vehiculos] = await Promise.all([
+    listarRutas(db),
+    listarVehiculos(db, { soloActivos: true }),
+  ]);
+
+  const rutaActiva = rutas[0] || null;
+  let analisis = ultimoAnalisisRuta;
+  let cargarClimaEnSegundoPlano = false;
+  if (!analisis && rutaActiva) {
+    const hitosInit = await listarHitosPorRuta(db, rutaActiva.id_ruta);
+    const tortInit = calcularTortuosityRuta(hitosInit);
+    const osrmInit = await consultarRutaVialReal(hitosInit);
+    const durInit = osrmInit?.duracion_segundos || tortInit?.duracion_segundos || 0;
+    const paradasInit = calcularParadasTacografoEnMapa(hitosInit, osrmInit, durInit, rutaActiva.fecha_salida);
+    analisis = {
+      idRuta: rutaActiva.id_ruta,
+      nombreRuta: rutaActiva.nombre_ruta,
+      hitos: hitosInit,
+      tortuosity: tortInit,
+      osrm: osrmInit,
+      paradasTacografo: paradasInit,
+      clima2h: [],
+      fechaSalida: rutaActiva.fecha_salida,
+    };
+    ultimoAnalisisRuta = analisis;
+    cargarClimaEnSegundoPlano = true;
+  }
+
+  const hitosMapa = analisis?.hitos || [];
+  const tort = analisis?.tortuosity || null;
+  const osrm = analisis?.osrm || null;
+  const paradasTaco = analisis?.paradasTacografo || [];
+  const clima2h = analisis?.clima2h || [];
+  const desvPct =
+    tort && osrm && osrm.distancia_km > 0
+      ? (((tort.distancia_km - osrm.distancia_km) / osrm.distancia_km) * 100).toFixed(1)
+      : null;
+
+  const durActivaSeg = osrm?.duracion_segundos || tort?.duracion_segundos || 0;
+  const distActivaKm = osrm?.distancia_km || tort?.distancia_km || 0;
+  const hitosTimeline = construirHitosDeRuta({
+    hitos: hitosMapa,
+    paradasTacografo: paradasTaco,
+    clima2h,
+    fechaSalidaIso: analisis?.fechaSalida || hitosMapa[0]?.eta_estimada || new Date().toISOString(),
+    duracionConduccionSeg: durActivaSeg,
+    distanciaKm: distActivaKm,
+  });
+
+  const osrmTacoTotalSeg = osrm
+    ? planificarTacografoRuta({
+        duracionConduccionSegundos: osrm.duracion_segundos,
+        fechaSalida: analisis?.fechaSalida || new Date().toISOString(),
+        hitos: hitosMapa,
+      }).duracionTotalConTacografoSeg
+    : null;
+
+  cont.innerHTML = `
+    <div class="routes-workspace">
+      <!-- PANEL IZQUIERDO: PLANIFICADOR, TORTUOSITY, PARADAS 4,5H, CLIMA CADA 2H Y RUTAS GUARDADAS -->
+      <div class="routes-left-panel">
+        <div class="card">
+          <h3><span>Planificador de Rutas</span><span class="pill INFO">Auditado</span></h3>
+          <div class="form-grid">
+            <div class="field">
+              <label for="ruta-origen">Origen (CP o población)</label>
+              <input id="ruta-origen" list="cp-datalist" value="${esc(formRutaActual.origen)}" />
+            </div>
+            <div class="field">
+              <label for="ruta-parada">Parada intermedia (opcional)</label>
+              <input id="ruta-parada" list="cp-datalist" value="${esc(formRutaActual.parada)}" />
+            </div>
+            <div class="field">
+              <label for="ruta-destino">Destino (CP o población)</label>
+              <input id="ruta-destino" list="cp-datalist" value="${esc(formRutaActual.destino)}" />
+            </div>
+            <div class="field">
+              <label for="ruta-vehiculo">Cabeza Tractora</label>
+              <select id="ruta-vehiculo">
+                ${vehiculos
+                  .filter((v) => v.estado === 'ACTIVO')
+                  .map((v) => `<option value="${v.id_vehiculo}" ${Number(formRutaActual.idVehiculo) === v.id_vehiculo ? 'selected' : ''}>${esc(v.matricula)} — ${esc(v.marca)}</option>`)
+                  .join('')}
+              </select>
+            </div>
+          </div>
+          <datalist id="cp-datalist">
+            <option value="30001 Murcia"></option>
+            <option value="28001 Madrid"></option>
+            <option value="28756 Somosierra"></option>
+            <option value="48001 Bilbao"></option>
+            <option value="08001 Barcelona"></option>
+            <option value="46001 Valencia"></option>
+            <option value="41001 Sevilla"></option>
+            <option value="50001 Zaragoza"></option>
+            <option value="36201 Vigo"></option>
+            <option value="03001 Alicante"></option>
+            <option value="11201 Algeciras"></option>
+            <option value="20301 Irún"></option>
+          </datalist>
+
+          <div class="btn-row">
+            <button type="button" class="btn" id="btn-paso1" style="flex:1;">Calcular y trazar ruta</button>
+            <button type="button" class="btn primary" id="btn-paso2" style="flex:1;">Guardar ruta</button>
+          </div>
+          <div id="ruta-feedback"></div>
+
+          <div class="compare-strip" id="compare-strip">
+            <div class="compare-box" id="cmp-tortuosity">
+              <strong>Estimación Tortuosity Engine (Calibrado)</strong>
+              <div class="cmp-val">${tort ? `${tort.distancia_km} km` : '—'}${tort?.velocidad_media_kmh ? ` <span style="font-size:11px;font-weight:600;color:#94a3b8;">(${tort.velocidad_media_kmh} km/h)</span>` : ''}</div>
+              <div class="cmp-sub">${
+                tort
+                  ? formatearDesgloseTiempoRuta(tort.duracion_segundos, tort.duracion_con_tacografo_seg)
+                  : 'Introduce origen y destino'
+              }</div>
+            </div>
+            <div class="compare-box" id="cmp-osrm">
+              <strong>Trazado Vial Real (Perfil Camión)</strong>
+              <div class="cmp-val">${osrm ? `${osrm.distancia_km} km` : '—'}${osrm?.velocidad_media_kmh ? ` <span style="font-size:11px;font-weight:600;color:#94a3b8;">(${osrm.velocidad_media_kmh} km/h)</span>` : ''}</div>
+              <div class="cmp-sub">${
+                osrm
+                  ? `${formatearDesgloseTiempoRuta(osrm.duracion_segundos, osrmTacoTotalSeg || osrm.duracion_segundos)}${desvPct !== null ? ` · desv. ${Number(desvPct) >= 0 ? '+' : ''}${desvPct}%` : ''}`
+                  : 'Pulsa Calcular para trazar'
+              }</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3><span>Enviar ruta a navegador</span><span class="pill INFO">Deep Links</span></h3>
+          <div class="nav-dispatch-grid">
+            <button type="button" class="btn sm nav-btn gmaps" data-enviar-nav="GOOGLE_MAPS">Google Maps</button>
+            <button type="button" class="btn sm nav-btn amaps" data-enviar-nav="APPLE_MAPS">Apple Maps</button>
+            <button type="button" class="btn sm nav-btn waze" data-enviar-nav="WAZE">Waze</button>
+            <button type="button" class="btn sm nav-btn gpx" data-enviar-nav="GPX">GPX (Camión)</button>
+          </div>
+          <p class="nav-dispatch-note">
+            Al enviar se marca la ruta como <strong>COMPLETADA</strong> y se registra en <strong>Registro de Viajes</strong> con conductor, vehículo, plataforma y hora. Google Maps, Apple Maps y Waze usan perfil turismo; <strong>GPX</strong> conserva el trazado de camión.
+          </p>
+          <div id="envio-nav-feedback"></div>
+        </div>
+
+        <div class="card">
+          <h3><span>Hitos de la Ruta</span><span class="pill INFO" id="hitos-ruta-count">${hitosTimeline.length} hito(s)</span></h3>
+          <div id="taco-paradas-box">
+            ${renderHitosDeRuta(hitosTimeline)}
+          </div>
+        </div>
+
+        <div class="card">
+          <h3><span>Clima cada 2 h de Conducción</span><span class="pill VERDE">${clima2h.length} puntos</span></h3>
+          <div id="clima-resultados">
+            ${renderTablaClima2h(clima2h)}
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>Rutas Guardadas (${rutas.length})</h3>
+          <div class="table-wrap">
+            <table class="tbl">
+              <thead><tr><th>Ruta</th><th>Dist.</th><th>Duración</th><th>Estado</th><th></th></tr></thead>
+              <tbody>
+                ${rutas
+                  .map(
+                    (r) => `<tr>
+                    <td><strong>${esc(r.nombre_ruta)}</strong></td>
+                    <td>${Number(r.distancia_km).toFixed(0)} km</td>
+                    <td>${formatearDuracionTacografo(r.duracion_segundos)}</td>
+                    <td><span class="pill ${r.estado === 'COMPLETADA' ? 'COMPLETADO' : 'INFO'}">${esc(r.estado || 'PLANIFICADA')}</span></td>
+                    <td><button type="button" class="btn sm" data-clima-ruta="${r.id_ruta}">Ver</button></td>
+                  </tr>`
+                  )
+                  .join('')}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- PANEL DERECHO: MAPA INTERACTIVO A PANTALLA COMPLETA -->
+      <div class="routes-right-map">
+        <div class="map-toolbar" style="margin-top:0;">
+          <span id="map-route-status">
+            ${
+              osrm
+                ? `Trazado real: <strong>${osrm.distancia_km} km</strong> · ${formatearDuracionTacografo(osrm.duracion_segundos)} · ${paradasTaco.length} parada(s) tacógrafo · clima cada 2 h`
+                : 'Mapa interactivo cargado'
+            }
+          </span>
+          <div style="display:flex;gap:6px;">
+            <button type="button" class="btn sm" id="btn-map-theme">${temaMapa === 'dark' ? 'Mapa Claro' : 'Mapa Nocturno'}</button>
+            <button type="button" class="btn sm" id="btn-map-fit">Centrar ruta</button>
+          </div>
+        </div>
+        <div class="map-box">
+          <div id="mapa-leaflet"></div>
+          <div id="map-hito-hud" class="map-hito-hud hidden"></div>
+          <div class="map-legend">
+            <span><strong style="color:#16a34a;">●</strong> Origen / Clima OK</span>
+            <span><strong style="color:#2563eb;">●</strong> Parada</span>
+            <span><strong style="color:#dc2626;">●</strong> Destino</span>
+            <span><strong style="color:#f59e0b;">●</strong> Alerta clima (cada 2h)</span>
+            <span><strong style="color:#7c3aed;">●</strong> Pausa tacógrafo (4,5h)</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+
+  await montarYActualizarMapaReal({
+    hitos: hitosMapa,
+    osrm,
+    clima2h,
+    paradasTacografo: paradasTaco,
+    esConfirmada: true,
+  });
+
+  // Si entramos por primera vez, cargar clima cada 2h en segundo plano sin bloquear el mapa
+  if (cargarClimaEnSegundoPlano && hitosMapa.length >= 2) {
+    const durBase = osrm?.duracion_segundos || tort?.duracion_segundos || 0;
+    consultarClimaCada2Horas(hitosMapa, osrm, durBase, analisis?.fechaSalida).then((ptsClima) => {
+      if (ultimoAnalisisRuta === analisis) {
+        analisis.clima2h = ptsClima;
+      }
+      const box = document.getElementById('clima-resultados');
+      if (box) box.innerHTML = renderTablaClima2h(ptsClima);
+      const hitosActualizados = construirHitosDeRuta({
+        hitos: hitosMapa,
+        paradasTacografo: paradasTaco,
+        clima2h: ptsClima,
+        fechaSalidaIso: analisis?.fechaSalida || hitosMapa[0]?.eta_estimada || new Date().toISOString(),
+        duracionConduccionSeg: durBase,
+        distanciaKm: osrm?.distancia_km || tort?.distancia_km || 0,
+      });
+      const tacoBoxBg = document.getElementById('taco-paradas-box');
+      if (tacoBoxBg) tacoBoxBg.innerHTML = renderHitosDeRuta(hitosActualizados);
+      const hitosCountBg = document.getElementById('hitos-ruta-count');
+      if (hitosCountBg) hitosCountBg.textContent = `${hitosActualizados.length} hito(s)`;
+      if (mapaLeafletInstancia && grupoCapasExtraMapa && window.L) {
+        const L = window.L;
+        ptsClima.forEach((c, idx) => {
+          const clave = `clima-${c.indice ?? idx}`;
+          const icono = c.icono || obtenerIconoClima(c);
+          const icon = L.divIcon({
+            className: 'tt-custom-icon',
+            html: `<div class="weather-2h-pin ${esc(c.nivel_alerta)}">${esc(icono)} ${c.horas}h · ${Number(c.temperatura).toFixed(0)}°C</div>`,
+            iconSize: [96, 22],
+            iconAnchor: [48, 11],
+          });
+          const m = L.marker([c.lat, c.lon + 0.14], { icon });
+          m.on('click', () => activarHitoDesdeMapa(clave));
+          grupoCapasExtraMapa.addLayer(m);
+          marcadoresPorClaveMapa.set(clave, m);
+        });
+      }
+    });
+  }
+
+  document.getElementById('btn-map-theme').addEventListener('click', (ev) => {
+    temaMapa = temaMapa === 'dark' ? 'light' : 'dark';
+    aplicarCapaBaseMapa(mapaLeafletInstancia, temaMapa);
+    ev.target.textContent = temaMapa === 'dark' ? 'Mapa Claro' : 'Mapa Nocturno';
+  });
+
+  document.getElementById('btn-map-fit').addEventListener('click', () => {
+    if (mapaLeafletInstancia && window.L && hitosMapa.length >= 2) {
+      const bounds = window.L.latLngBounds(hitosMapa.map((h) => [Number(h.lat), Number(h.lon)]));
+      mapaLeafletInstancia.fitBounds(bounds, { padding: [44, 44] });
+    }
+  });
+
+  // Clic en cualquier hito de la ruta -> zoom en mapa + HUD del hito/clima
+  const contHitosTimeline = document.getElementById('taco-paradas-box');
+  if (contHitosTimeline) {
+    contHitosTimeline.addEventListener('click', (e) => {
+      const card = e.target.closest('[data-hito-idx]');
+      if (!card) return;
+      const idx = Number(card.dataset.hitoIdx);
+      const ev = hitosTimelineActual[idx];
+      if (!ev) return;
+      contHitosTimeline.querySelectorAll('.rt-item.is-active').forEach((el) => el.classList.remove('is-active'));
+      card.classList.add('is-active');
+      enfocarHitoEnMapa(ev);
+    });
+  }
+
+  // Clic en cualquier fila de la tabla Clima cada 2 h -> zoom en mapa + HUD de ese punto
+  const contTablaClima = document.getElementById('clima-resultados');
+  if (contTablaClima) {
+    contTablaClima.addEventListener('click', (e) => {
+      const row = e.target.closest('[data-clima-idx]');
+      if (!row) return;
+      const cIdx = Number(row.dataset.climaIdx);
+      const ev = hitosTimelineActual.find((item) => item.claveMapa === `clima-${cIdx}`);
+      if (ev) {
+        if (contHitosTimeline) {
+          contHitosTimeline.querySelectorAll('.rt-item.is-active').forEach((el) => el.classList.remove('is-active'));
+          const idxEv = hitosTimelineActual.indexOf(ev);
+          const card = contHitosTimeline.querySelector(`[data-hito-idx="${idxEv}"]`);
+          if (card) card.classList.add('is-active');
+        }
+        enfocarHitoEnMapa(ev);
+      }
+    });
+  }
+
+  // Cálculo instantáneo automático con Tortuosity Engine + pausas 45m/4h30 al escribir CP/población
+  const actualizarEstimacionInstantanea = () => {
+    const origVal = document.getElementById('ruta-origen').value.trim();
+    const paradaTxt = document.getElementById('ruta-parada').value.trim();
+    const destVal = document.getElementById('ruta-destino').value.trim();
+    const pOrig = buscadorCP.resolver(origVal);
+    const pParada = paradaTxt ? buscadorCP.resolver(paradaTxt) : null;
+    const pDest = buscadorCP.resolver(destVal);
+    const boxTort = document.getElementById('cmp-tortuosity');
+    if (!pOrig || !pDest || !boxTort) return;
+
+    const pts = pParada ? [pOrig, pParada, pDest] : [pOrig, pDest];
+    const hitosTemp = pts.map((pt, i) => ({
+      orden: i + 1,
+      poblacion: `${pt.poblacion} (${pt.cp})`,
+      lat: pt.lat,
+      lon: pt.lon,
+    }));
+    const t = calcularTortuosityRuta(hitosTemp);
+    if (!t) return;
+    boxTort.innerHTML = `
+      <strong>Estimación Tortuosity Engine (en vivo)</strong>
+      <div class="cmp-val">${t.distancia_km} km <span style="font-size:11px;font-weight:600;color:#94a3b8;">(${t.velocidad_media_kmh} km/h)</span></div>
+      <div class="cmp-sub">${formatearDesgloseTiempoRuta(t.duracion_segundos, t.duracion_con_tacografo_seg)}</div>
+    `;
+    const ahoraIso = new Date().toISOString();
+    const paradasLive = calcularParadasTacografoEnMapa(
+      hitosTemp,
+      { distancia_km: t.distancia_km, geometria: null },
+      t.duracion_segundos,
+      ahoraIso
+    );
+    const hitosLive = construirHitosDeRuta({
+      hitos: hitosTemp,
+      paradasTacografo: paradasLive,
+      clima2h: [],
+      fechaSalidaIso: ahoraIso,
+      duracionConduccionSeg: t.duracion_segundos,
+      distanciaKm: t.distancia_km,
+    });
+    const tacoBox = document.getElementById('taco-paradas-box');
+    if (tacoBox) {
+      tacoBox.innerHTML = renderHitosDeRuta(hitosLive);
+    }
+    const hitosCount = document.getElementById('hitos-ruta-count');
+    if (hitosCount) hitosCount.textContent = `${hitosLive.length} hito(s)`;
+  };
+  ['ruta-origen', 'ruta-parada', 'ruta-destino'].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) {
+      el.addEventListener('input', actualizarEstimacionInstantanea);
+      el.addEventListener('change', actualizarEstimacionInstantanea);
+    }
+  });
+
+  // Calcular y trazar ruta (Tortuosity + Vial Real + Paradas 4.5h + Clima 2h + Auditoría CONSULTA_RUTA)
+  const calcularRutaActual = async (modoAuditoria = 'CALCULO') => {
+    const fb = document.getElementById('ruta-feedback');
+    const origVal = document.getElementById('ruta-origen').value.trim();
+    const paradaTxt = document.getElementById('ruta-parada').value.trim();
+    const destVal = document.getElementById('ruta-destino').value.trim();
+    const vehSel = document.getElementById('ruta-vehiculo');
+    const vehId = Number(vehSel?.value) || null;
+    const vehLabel = vehSel?.selectedOptions?.[0]?.textContent || '';
+
+    formRutaActual = {
+      origen: origVal,
+      parada: paradaTxt,
+      destino: destVal,
+      idVehiculo: vehId,
+    };
+
+    const pOrig = buscadorCP.resolver(origVal);
+    const pParada = paradaTxt ? buscadorCP.resolver(paradaTxt) : null;
+    const pDest = buscadorCP.resolver(destVal);
+
+    if (!pOrig || !pDest) {
+      fb.innerHTML = '<div class="alert err">Introduce un origen y destino válidos de España (código postal de 5 dígitos o población).</div>';
+      return null;
+    }
+
+    const puntos = pParada ? [pOrig, pParada, pDest] : [pOrig, pDest];
+    const salidaIso = new Date().toISOString();
+    const hitosBase = puntos.map((pt, i) => ({
+      orden: i + 1,
+      tipo_hito: i === 0 ? 'ORIGEN' : i === puntos.length - 1 ? 'DESTINO' : 'PARADA',
+      poblacion: `${pt.poblacion} (${pt.cp})`,
+      lat: pt.lat,
+      lon: pt.lon,
+      eta_estimada: salidaIso,
+      tiempo_estancia_min: i > 0 && i < puntos.length - 1 ? 30 : 0,
+    }));
+
+    fb.innerHTML = '<div class="alert">Calculando trazado vial, paradas de tacógrafo (4,5 h) y clima cada 2 h...</div>';
+    const nuevoAnalisis = await analizarCorredorCompleto(hitosBase, salidaIso);
+
+    // Recalcular ETAs exactas
+    const salidaMs = new Date(salidaIso).getTime();
+    let acumSeg = 0;
+    const durBase = nuevoAnalisis.osrm?.duracion_segundos || nuevoAnalisis.tortuosity?.duracion_segundos || 0;
+    for (let i = 1; i < hitosBase.length; i++) {
+      acumSeg += Math.round(nuevoAnalisis.osrm?.legs?.[i - 1]?.duration || durBase / (hitosBase.length - 1));
+      hitosBase[i].eta_estimada = new Date(salidaMs + acumSeg * 1000).toISOString();
+    }
+
+    previewPlan = {
+      claveInputs: `${origVal}|${paradaTxt}|${destVal}`,
+      puntos,
+      hitos: hitosBase,
+      distancia_km: nuevoAnalisis.osrm?.distancia_km || nuevoAnalisis.tortuosity?.distancia_km || 0,
+      duracion_segundos: durBase,
+      osrm: nuevoAnalisis.osrm,
+    };
+    ultimoAnalisisRuta = nuevoAnalisis;
+
+    await auditarConsultaRuta(origVal, paradaTxt, destVal, vehLabel, nuevoAnalisis, modoAuditoria);
+    return { previewPlan, analisis: nuevoAnalisis };
+  };
+
+  document.getElementById('btn-paso1').addEventListener('click', async () => {
+    const res = await calcularRutaActual('CALCULO');
+    if (res) await renderVistaRutasClima(cont);
+  });
+
+  document.getElementById('btn-paso2').addEventListener('click', async () => {
+    const fb = document.getElementById('ruta-feedback');
+    const origVal = document.getElementById('ruta-origen').value.trim();
+    const paradaTxt = document.getElementById('ruta-parada').value.trim();
+    const destVal = document.getElementById('ruta-destino').value.trim();
+    const claveActual = `${origVal}|${paradaTxt}|${destVal}`;
+
+    if (!previewPlan || !previewPlan.puntos || previewPlan.claveInputs !== claveActual) {
+      const calc = await calcularRutaActual('GUARDADO');
+      if (!calc) return;
+    } else {
+      formRutaActual = {
+        origen: origVal,
+        parada: paradaTxt,
+        destino: destVal,
+        idVehiculo: Number(document.getElementById('ruta-vehiculo')?.value) || null,
+      };
+    }
+    try {
+      const idVeh = Number(document.getElementById('ruta-vehiculo').value) || null;
+      const orig = previewPlan.puntos[0];
+      const dest = previewPlan.puntos[previewPlan.puntos.length - 1];
+
+      const rutaCreada = await crearRutaAuditada(db, sesionActual, {
+        id_usuario: sesionActual.id_usuario,
+        id_vehiculo: idVeh,
+        nombre_ruta: `${orig.poblacion} → ${dest.poblacion}`,
+        origen_texto: `${orig.poblacion} (${orig.cp})`,
+        origen_cp: orig.cp,
+        origen_lat: orig.lat,
+        origen_lon: orig.lon,
+        destino_texto: `${dest.poblacion} (${dest.cp})`,
+        destino_cp: dest.cp,
+        destino_lat: dest.lat,
+        destino_lon: dest.lon,
+        distancia_km: previewPlan.distancia_km,
+        duracion_segundos: previewPlan.duracion_segundos,
+        fecha_salida: previewPlan.hitos[0].eta_estimada,
+        estado: 'PLANIFICADA',
+        hitos: previewPlan.hitos,
+      });
+
+      await ejecutarClimaParaRuta(rutaCreada.id_ruta, previewPlan.osrm);
+      await renderVistaRutasClima(cont);
+    } catch (err) {
+      fb.innerHTML = `<div class="alert err">Error al guardar la ruta: ${esc(err.message)}</div>`;
+    }
+  });
+
+  cont.querySelectorAll('[data-enviar-nav]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const plataforma = btn.dataset.enviarNav;
+      const fbNav = document.getElementById('envio-nav-feedback');
+      const hitosEnvio = ultimoAnalisisRuta?.hitos || [];
+      if (hitosEnvio.length < 2) {
+        if (fbNav) fbNav.innerHTML = '<div class="alert err">Calcula o selecciona primero una ruta con origen y destino.</div>';
+        return;
+      }
+
+      const orig = hitosEnvio[0];
+      const dest = hitosEnvio[hitosEnvio.length - 1];
+      const nombreRuta =
+        ultimoAnalisisRuta?.nombreRuta ||
+        `${orig.poblacion || 'Origen'} → ${dest.poblacion || 'Destino'}`;
+      const vehSel = document.getElementById('ruta-vehiculo');
+      const idVehiculo = Number(vehSel?.value) || Number(formRutaActual.idVehiculo) || null;
+      const vehObj = vehiculos.find((v) => Number(v.id_vehiculo) === Number(idVehiculo)) || null;
+      const matriculaVeh = vehObj?.matricula || null;
+      const distKm = ultimoAnalisisRuta?.osrm?.distancia_km || ultimoAnalisisRuta?.tortuosity?.distancia_km || 0;
+      const durSeg = ultimoAnalisisRuta?.osrm?.duracion_segundos || ultimoAnalisisRuta?.tortuosity?.duracion_segundos || 0;
+      const numParadasTaco = ultimoAnalisisRuta?.paradasTacografo?.length || 0;
+      const ahoraIso = new Date().toISOString();
+
+      let idRutaFinal = ultimoAnalisisRuta?.idRuta || null;
+      try {
+        if (idRutaFinal) {
+          await actualizarRuta(db, idRutaFinal, { estado: 'COMPLETADA', id_vehiculo: idVehiculo });
+        } else {
+          const creada = await crearRutaAuditada(db, sesionActual, {
+            id_usuario: sesionActual.id_usuario,
+            id_vehiculo: idVehiculo,
+            nombre_ruta: nombreRuta,
+            origen_texto: orig.poblacion || 'Origen',
+            origen_cp: null,
+            origen_lat: Number(orig.lat),
+            origen_lon: Number(orig.lon),
+            destino_texto: dest.poblacion || 'Destino',
+            destino_cp: null,
+            destino_lat: Number(dest.lat),
+            destino_lon: Number(dest.lon),
+            distancia_km: distKm,
+            duracion_segundos: durSeg,
+            fecha_salida: ahoraIso,
+            estado: 'COMPLETADA',
+            hitos: hitosEnvio,
+          });
+          idRutaFinal = creada?.id_ruta || null;
+          if (ultimoAnalisisRuta) {
+            ultimoAnalisisRuta.idRuta = idRutaFinal;
+            ultimoAnalisisRuta.nombreRuta = nombreRuta;
+          }
+        }
+
+        const url = generarUrlPlataforma(plataforma, hitosEnvio, nombreRuta);
+
+        await registrarEnvioRuta(db, {
+          id_ruta: idRutaFinal,
+          nombre_ruta: nombreRuta,
+          origen_texto: orig.poblacion || 'Origen',
+          destino_texto: dest.poblacion || 'Destino',
+          id_conductor: sesionActual.id_usuario,
+          nombre_conductor: `${sesionActual.nombre || ''} ${sesionActual.apellidos || ''}`.trim() || sesionActual.username,
+          email_conductor: sesionActual.email || null,
+          id_vehiculo: idVehiculo,
+          matricula_vehiculo: matriculaVeh,
+          plataforma,
+          url_enviada: url,
+          distancia_km: distKm,
+          duracion_segundos: durSeg,
+          paradas_tacografo: numParadasTaco,
+          estado_ruta: 'COMPLETADA',
+          enviado_en_utc: ahoraIso,
+        });
+
+        await registrarIncidenciaAuditoria(
+          db,
+          {
+            tipo_incidencia: 'ENVIO_RUTA_PLATAFORMA',
+            entidad: 'envio_ruta',
+            accion: 'INSERT',
+            resultado: 'EXITO',
+            motivo: `RUTA_ENVIADA_${plataforma}`,
+            ip_publica: ipPublicaCliente,
+            id_registro: idRutaFinal,
+            datos_introducidos: {
+              plataforma,
+              id_ruta: idRutaFinal,
+              nombre_ruta: nombreRuta,
+              conductor: `${sesionActual.nombre || ''} ${sesionActual.apellidos || ''}`.trim(),
+              vehiculo: matriculaVeh || '—',
+              hora_envio: formatearFechaHoraLocalYUtc(ahoraIso),
+              estado_ruta: 'COMPLETADA',
+              url_enviada: url,
+            },
+          },
+          sesionActual
+        );
+
+        if (plataforma === 'GPX') {
+          const xml = generarContenidoGpx({
+            nombreRuta,
+            hitos: hitosEnvio,
+            paradasTacografo: ultimoAnalisisRuta?.paradasTacografo || [],
+            geometria: ultimoAnalisisRuta?.osrm?.geometria || null,
+          });
+          const blob = new Blob([xml], { type: 'application/gpx+xml;charset=utf-8' });
+          const href = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = href;
+          a.download = url;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          setTimeout(() => URL.revokeObjectURL(href), 2000);
+        } else {
+          window.open(url, '_blank', 'noopener,noreferrer');
+        }
+
+        const labelPlat = PLATAFORMAS_NAVEGACION[plataforma]?.etiqueta || plataforma;
+        await renderVistaRutasClima(cont);
+        const fbPost = document.getElementById('envio-nav-feedback');
+        if (fbPost) {
+          fbPost.innerHTML = `<div class="alert ok">Enviada a <strong>${esc(labelPlat)}</strong> y registrada como <strong>COMPLETADA</strong> (${esc(formatearHoraLocalYUtc(ahoraIso))}).</div>`;
+        }
+      } catch (err) {
+        if (fbNav) fbNav.innerHTML = `<div class="alert err">No se pudo enviar/registrar la ruta: ${esc(err.message)}</div>`;
+      }
+    });
+  });
+
+  cont.querySelectorAll('[data-clima-ruta]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const idRuta = Number(btn.dataset.climaRuta);
+      const rutaSel = rutas.find((r) => r.id_ruta === idRuta);
+      const hitosSel = await listarHitosPorRuta(db, idRuta);
+      if (rutaSel) {
+        formRutaActual = {
+          origen: rutaSel.origen_texto || formRutaActual.origen,
+          parada: hitosSel.length > 2 ? (hitosSel[1].poblacion || '') : '',
+          destino: rutaSel.destino_texto || formRutaActual.destino,
+          idVehiculo: rutaSel.id_vehiculo || formRutaActual.idVehiculo,
+        };
+      }
+      const fechaSalidaActual = new Date().toISOString();
+      const nuevoAnalisis = await analizarCorredorCompleto(hitosSel, fechaSalidaActual, { forzarRed: true });
+      const salidaMs = new Date(fechaSalidaActual).getTime();
+      const durBase = nuevoAnalisis.osrm?.duracion_segundos || nuevoAnalisis.tortuosity?.duracion_segundos || 0;
+      let acumSeg = 0;
+      nuevoAnalisis.hitos = hitosSel.map((h, i) => {
+        if (i === 0) return { ...h, eta_estimada: fechaSalidaActual };
+        acumSeg += Math.round(nuevoAnalisis.osrm?.legs?.[i - 1]?.duration || durBase / Math.max(1, hitosSel.length - 1));
+        return { ...h, eta_estimada: new Date(salidaMs + acumSeg * 1000).toISOString() };
+      });
+      nuevoAnalisis.idRuta = rutaSel?.id_ruta || idRuta;
+      nuevoAnalisis.nombreRuta = rutaSel?.nombre_ruta || `${rutaSel?.origen_texto || ''} → ${rutaSel?.destino_texto || ''}`;
+      ultimoAnalisisRuta = nuevoAnalisis;
+      await auditarConsultaRuta(
+        rutaSel?.origen_texto || '',
+        hitosSel.length > 2 ? hitosSel[1].poblacion : '',
+        rutaSel?.destino_texto || '',
+        '',
+        nuevoAnalisis,
+        'CONSULTA_GUARDADA'
+      );
+      await renderVistaRutasClima(cont);
+    });
+  });
+}
+
+async function ejecutarClimaParaRuta(idRuta, osrmPrevio = null) {
+  const hitos = await listarHitosPorRuta(db, idRuta);
+  const disparador = new DisparadorProcesoClima({
+    clienteClima: async (hito) => {
+      const t0 = performance.now();
+      try {
+        const res = await climaCliente.obtenerPrevisionPorHito(hito);
+        const ms = Number((performance.now() - t0).toFixed(1));
+        return { ...res, latencia_ms: ms, origen: 'Servicio Meteorológico' };
+      } catch {
+        const celdas = calcularCeldasCuadricula(hito.lat, hito.lon);
+        return {
+          temperatura: hito.lat > 40.8 ? 1.8 : 11.4,
+          viento_kmh: hito.lat > 40.8 ? 42 : 14,
+          lluvia_mm: 0.2,
+          nieve_cm: 0,
+          niebla: hito.lat > 40.8 ? 1 : 0,
+          celda_008: celdas.claveFina,
+          descripcion_alerta: hito.lat > 40.8 ? 'Posible niebla o helada en puerto' : 'Condiciones favorables',
+          latencia_ms: 0.5,
+          origen: 'Estimación local',
+        };
+      }
+    },
+  });
+
+  const job = disparador.dispararTrasConfirmacion(db, idRuta, { forzar: true });
+  await job.promesa;
+  const registros = await listarClimaPorRuta(db, idRuta);
+  ultimoResultadoClima = { idRuta, registros };
+}
+
+function renderTablaClima2h(puntosClima = []) {
+  if (!puntosClima || puntosClima.length === 0) {
+    return '<div class="alert" style="margin:0;">Calcula una ruta para consultar la previsión meteorológica cada 2 horas de conducción.</div>';
+  }
+  return `
+    <div class="table-wrap">
+      <table class="tbl">
+        <thead><tr><th>Tramo (cada 2h)</th><th>Temp.</th><th>Viento</th><th>Alerta</th></tr></thead>
+        <tbody>
+          ${puntosClima
+            .map(
+              (c, idx) => `<tr class="clima-row-clickable" data-clima-idx="${c.indice ?? idx}" title="Pulsa para hacer zoom y ver HUD en el mapa">
+              <td><strong>${esc(c.icono || obtenerIconoClima(c))} ${esc(c.etiqueta)}</strong></td>
+              <td>${Number(c.temperatura).toFixed(1)} °C</td>
+              <td>${Number(c.viento_kmh).toFixed(0)} km/h</td>
+              <td><span class="pill ${esc(c.nivel_alerta)}" title="${esc(c.motivo_alerta || obtenerMotivoAlertaClima(c))}">${esc(c.nivel_alerta)}</span></td>
+            </tr>`
+            )
+            .join('')}
+        </tbody>
+      </table>
+    </div>
+  `;
+}
+
+function renderTablaClima(registros, hitos = []) {
+  const porId = new Map(hitos.map((h) => [h.id_hito, h.poblacion]));
+  return `
+    <div class="table-wrap">
+      <table class="tbl">
+        <thead><tr><th>Hito</th><th>Temp.</th><th>Viento</th><th>Alerta</th><th>Descripción</th></tr></thead>
+        <tbody>
+          ${registros
+            .map(
+              (c) => `<tr>
+              <td><strong>${esc(c.poblacion || porId.get(c.id_hito) || `Hito #${c.id_hito}`)}</strong></td>
+              <td>${Number(c.temperatura).toFixed(1)} °C</td>
+              <td>${Number(c.viento_kmh).toFixed(1)} km/h</td>
+              <td><span class="pill ${esc(c.nivel_alerta)}">${esc(c.nivel_alerta)}</span></td>
+              <td style="font-size:11.5px;">${esc(c.descripcion_alerta || 'Condiciones favorables')}</td>
+            </tr>`
+            )
+            .join('')}
+        </tbody>
+      </table>
+    </div>
+  `;
+}
+
+// =====================================================================
+// VISTA 3: MOTOR NORMATIVO DE TACÓGRAFO CE 561/2006 (SPRINT 3)
+// =====================================================================
+let filtroViajes = {
+  idConductor: 'TODOS',
+  plataforma: 'TODAS',
+};
+
+async function renderVistaViajes(cont) {
+  const esAdmin = sesionActual?.rol === 'ROL_ADMIN';
+  const [enviosTodos, conductores] = await Promise.all([
+    listarEnviosRuta(db, { sesion: sesionActual }),
+    esAdmin ? listarConductoresConEnvios(db) : Promise.resolve([]),
+  ]);
+
+  const enviosFiltrados = enviosTodos.filter((e) => {
+    if (esAdmin && filtroViajes.idConductor !== 'TODOS' && Number(e.id_conductor) !== Number(filtroViajes.idConductor)) {
+      return false;
+    }
+    if (filtroViajes.plataforma !== 'TODAS' && e.plataforma !== filtroViajes.plataforma) {
+      return false;
+    }
+    return true;
+  });
+
+  const contarPlat = (p) => enviosTodos.filter((e) => e.plataforma === p).length;
+  const labelPlat = (p) => PLATAFORMAS_NAVEGACION[p]?.etiqueta || p;
+  const clasePlat = (p) =>
+    p === 'GOOGLE_MAPS' ? 'INFO' : p === 'APPLE_MAPS' ? 'VERDE' : p === 'WAZE' ? 'AMARILLO' : 'COMPLETADO';
+
+  cont.innerHTML = `
+    <div class="kpi-grid" style="grid-template-columns: repeat(5, 1fr); margin-bottom: 14px;">
+      <div class="kpi-card"><div class="kpi-val">${enviosTodos.length}</div><div class="kpi-lbl">${esAdmin ? 'Total Viajes' : 'Mis Viajes'}</div></div>
+      <div class="kpi-card"><div class="kpi-val" style="color:#60a5fa;">${contarPlat('GOOGLE_MAPS')}</div><div class="kpi-lbl">Google Maps</div></div>
+      <div class="kpi-card"><div class="kpi-val" style="color:#e2e8f0;">${contarPlat('APPLE_MAPS')}</div><div class="kpi-lbl">Apple Maps</div></div>
+      <div class="kpi-card amber"><div class="kpi-val" style="color:#22d3ee;">${contarPlat('WAZE')}</div><div class="kpi-lbl">Waze</div></div>
+      <div class="kpi-card green"><div class="kpi-val" style="color:#4ade80;">${contarPlat('GPX')}</div><div class="kpi-lbl">GPX (Camión)</div></div>
+    </div>
+
+    <div class="card">
+      <h3>
+        <span>${esAdmin ? 'Registro de Viajes por Conductor' : 'Mis Viajes Enviados'}</span>
+        <span class="pill ${esAdmin ? 'INFO' : 'VERDE'}">${esAdmin ? 'Vista Administrador' : 'Solo tus viajes'}</span>
+      </h3>
+
+      <div class="form-grid" style="grid-template-columns: ${esAdmin ? '1fr 1fr auto' : '1fr auto'}; margin-bottom: 12px;">
+        ${
+          esAdmin
+            ? `<div class="field" style="margin:0;">
+                <label for="filtro-viaje-conductor">Conductor</label>
+                <select id="filtro-viaje-conductor">
+                  <option value="TODOS" ${filtroViajes.idConductor === 'TODOS' ? 'selected' : ''}>Todos los conductores</option>
+                  ${conductores
+                    .map(
+                      (c) => `<option value="${c.id_conductor}" ${String(filtroViajes.idConductor) === String(c.id_conductor) ? 'selected' : ''}>${esc(c.nombre_conductor)}${c.email_conductor ? ` (${esc(c.email_conductor)})` : ''}</option>`
+                    )
+                    .join('')}
+                </select>
+              </div>`
+            : ''
+        }
+        <div class="field" style="margin:0;">
+          <label for="filtro-viaje-plataforma">Plataforma</label>
+          <select id="filtro-viaje-plataforma">
+            <option value="TODAS" ${filtroViajes.plataforma === 'TODAS' ? 'selected' : ''}>Todas las plataformas</option>
+            <option value="GOOGLE_MAPS" ${filtroViajes.plataforma === 'GOOGLE_MAPS' ? 'selected' : ''}>Google Maps</option>
+            <option value="APPLE_MAPS" ${filtroViajes.plataforma === 'APPLE_MAPS' ? 'selected' : ''}>Apple Maps</option>
+            <option value="WAZE" ${filtroViajes.plataforma === 'WAZE' ? 'selected' : ''}>Waze</option>
+            <option value="GPX" ${filtroViajes.plataforma === 'GPX' ? 'selected' : ''}>GPX (Camión)</option>
+          </select>
+        </div>
+        <div class="field" style="margin:0; justify-content:flex-end;">
+          <button type="button" class="btn sm" id="btn-limpiar-filtros-viajes" style="height: 36px;">Limpiar filtros</button>
+        </div>
+      </div>
+
+      ${
+        enviosFiltrados.length === 0
+          ? '<div class="alert" style="margin:0;">Todavía no hay viajes registrados con este filtro. Envía una ruta a Google Maps, Apple Maps, Waze o GPX desde <strong>Rutas, Mapa y Clima</strong>.</div>'
+          : `<div class="table-wrap">
+              <table class="tbl">
+                <thead>
+                  <tr>
+                    <th>Fecha / Hora envío</th>
+                    <th>Ruta</th>
+                    ${esAdmin ? '<th>Conductor</th>' : ''}
+                    <th>Vehículo</th>
+                    <th>Plataforma</th>
+                    <th>Dist. / Duración</th>
+                    <th>Tacógrafo</th>
+                    <th>Estado</th>
+                    <th>Enlace</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${enviosFiltrados
+                    .map(
+                      (e) => `<tr>
+                      <td style="white-space:nowrap;"><code>${esc(formatearFechaHoraLocalYUtc(e.enviado_en_utc))}</code></td>
+                      <td><strong>${esc(e.nombre_ruta)}</strong></td>
+                      ${esAdmin ? `<td>${esc(e.nombre_conductor)}</td>` : ''}
+                      <td>${esc(e.matricula_vehiculo || '—')}</td>
+                      <td><span class="pill ${clasePlat(e.plataforma)}">${esc(labelPlat(e.plataforma))}</span></td>
+                      <td style="white-space:nowrap;">${Number(e.distancia_km || 0).toFixed(0)} km · ${formatearDuracionTacografo(e.duracion_segundos || 0)}</td>
+                      <td>${Number(e.paradas_tacografo || 0)} pausa(s)</td>
+                      <td><span class="pill COMPLETADO">${esc(e.estado_ruta || 'COMPLETADA')}</span></td>
+                      <td>${
+                        e.plataforma !== 'GPX' && e.url_enviada
+                          ? `<a class="btn sm" href="${esc(e.url_enviada)}" target="_blank" rel="noopener noreferrer">Abrir</a>`
+                          : `<span style="font-size:11px;color:#94a3b8;">${esc(e.url_enviada || 'GPX')}</span>`
+                      }</td>
+                    </tr>`
+                    )
+                    .join('')}
+                </tbody>
+              </table>
+            </div>`
+      }
+    </div>
+  `;
+
+  const selCond = document.getElementById('filtro-viaje-conductor');
+  if (selCond) {
+    selCond.addEventListener('change', async () => {
+      filtroViajes.idConductor = selCond.value;
+      await renderVistaViajes(cont);
+    });
+  }
+  const selPlat = document.getElementById('filtro-viaje-plataforma');
+  if (selPlat) {
+    selPlat.addEventListener('change', async () => {
+      filtroViajes.plataforma = selPlat.value;
+      await renderVistaViajes(cont);
+    });
+  }
+  const btnLimpiar = document.getElementById('btn-limpiar-filtros-viajes');
+  if (btnLimpiar) {
+    btnLimpiar.addEventListener('click', async () => {
+      filtroViajes = { idConductor: 'TODOS', plataforma: 'TODAS' };
+      await renderVistaViajes(cont);
+    });
+  }
+}
+
+async function renderVistaTacografo(cont) {
+  const rutas = await listarRutas(db);
+  const registros = await listarRegistrosTacografo(db);
+
+  cont.innerHTML = `
+    <div class="grid-60-40">
+      <div class="card">
+        <h3><span>Configuración del Conductor · Reglamento CE 561/2006</span><span class="pill INFO">4h30 / 45m · 9h/10h · 11h/9h</span></h3>
+        <div class="form-grid">
+          <div class="field full">
+            <label for="taco-ruta">Ruta planificada a calcular</label>
+            <select id="taco-ruta">
+              ${rutas.map((r) => `<option value="${r.id_ruta}">#${r.id_ruta} ${esc(r.nombre_ruta)} (${formatearDuracionTacografo(r.duracion_segundos)})</option>`).join('')}
+            </select>
+          </div>
+          <div class="field">
+            <label for="taco-tramo">Disponible en tramo actual (horas, máx. 4.5)</label>
+            <input id="taco-tramo" type="number" step="0.5" min="0.5" max="4.5" value="4.5" />
+          </div>
+          <div class="field">
+            <label for="taco-diario">Disponible en jornada diaria (horas, máx. 10)</label>
+            <input id="taco-diario" type="number" step="0.5" min="1" max="10" value="10" />
+          </div>
+          <div class="field">
+            <label for="taco-semanal">Disponible semanal (horas, máx. 56)</label>
+            <input id="taco-semanal" type="number" step="1" min="1" max="56" value="56" />
+          </div>
+          <div class="field">
+            <label for="taco-dur-custom">Conducción simulada extra (h, 0 = usar ruta)</label>
+            <input id="taco-dur-custom" type="number" step="1" min="0" max="24" value="0" />
+          </div>
+        </div>
+
+        <div class="check-row">
+          <label><input type="checkbox" id="taco-10h" checked /> Permitir conducción extendida de 10 h (máx. 2/sem)</label>
+          <label><input type="checkbox" id="taco-9h" /> Usar descansos diarios reducidos de 9 h (máx. 3/sem)</label>
+        </div>
+
+        <div class="btn-row">
+          <button type="button" class="btn primary" id="btn-calc-taco">Calcular y guardar planificación</button>
+        </div>
+        <div id="taco-feedback"></div>
+        <div id="taco-visual">${ultimoPlanTacografo ? renderVisualTacografo(ultimoPlanTacografo) : ''}</div>
+      </div>
+
+      <div class="card">
+        <h3>Registro de Bloques de Conducción y Descanso</h3>
+        <div class="table-wrap">
+          <table class="tbl">
+            <thead><tr><th>ID</th><th>Actividad</th><th>Duración</th><th>Infracción</th><th>Acción</th></tr></thead>
+            <tbody>
+              ${
+                registros.length === 0
+                  ? '<tr><td colspan="5" style="color:#64748b;">Pulsa calcular para generar y guardar los bloques CE 561/2006.</td></tr>'
+                  : registros
+                      .slice(0, 14)
+                      .map(
+                        (r) => `<tr>
+                    <td>#${r.id_tacografo}</td>
+                    <td><span class="pill ${r.tipo_actividad === 'CONDUCCION' ? 'INFO' : r.tipo_actividad === 'PAUSA_45M' ? 'AMARILLO' : 'VERDE'}">${esc(r.tipo_actividad)}</span></td>
+                    <td>${formatearDuracionTacografo(r.duracion_segundos)}</td>
+                    <td>${r.es_infraccion ? '<span class="pill ROJO">SÍ</span>' : '<span class="pill VERDE">NO</span>'}</td>
+                    <td>${r.es_infraccion && sesionActual.rol === 'ROL_ADMIN' ? `<button type="button" class="btn sm amber" data-reg-taco="${r.id_tacografo}">Regularizar Art.12</button>` : '—'}</td>
+                  </tr>`
+                      )
+                      .join('')
+              }
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  `;
+
+  document.getElementById('btn-calc-taco').addEventListener('click', async () => {
+    const fb = document.getElementById('taco-feedback');
+    try {
+      const idRuta = Number(document.getElementById('taco-ruta').value);
+      const tramoH = Number(document.getElementById('taco-tramo').value);
+      const diarioH = Number(document.getElementById('taco-diario').value);
+      const semanalH = Number(document.getElementById('taco-semanal').value);
+      const durCustomH = Number(document.getElementById('taco-dur-custom').value);
+      const permitir10h = document.getElementById('taco-10h').checked;
+      const permitir9h = document.getElementById('taco-9h').checked;
+
+      let estado = crearEstadoConductorTacografo({
+        permiteConduccion10h: permitir10h,
+        permiteDescansoReducido9h: permitir9h,
+      });
+      estado = actualizarEstadoConductorManual(estado, {
+        tramoRestanteSeg: Math.round(tramoH * 3600),
+        diariaRestanteSeg: Math.round(diarioH * 3600),
+        semanalRestanteSeg: Math.round(semanalH * 3600),
+        permiteConduccion10h: permitir10h,
+        permiteDescansoReducido9h: permitir9h,
+      });
+
+      const opciones = {
+        sesion: sesionActual,
+        id_usuario: sesionActual.id_usuario,
+        estadoConductor: estado,
+      };
+      if (durCustomH > 0) {
+        opciones.duracionConduccionSegundos = Math.round(durCustomH * 3600);
+      }
+
+      const res = await calcularYPersistirTacografoRuta(db, idRuta, opciones);
+      ultimoPlanTacografo = res.plan;
+      await renderVistaTacografo(cont);
+    } catch (err) {
+      fb.innerHTML = `<div class="alert err">${esc(err.message)}</div>`;
+    }
+  });
+
+  cont.querySelectorAll('[data-reg-taco]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      await regularizarRegistroTacografo(
+        db,
+        Number(btn.dataset.regTaco),
+        { es_infraccion: 0, motivo_regularizacion: 'Regularización Art. 12 CE 561/2006 por seguridad vial' },
+        { sesion: sesionActual }
+      );
+      await renderVistaTacografo(cont);
+    });
+  });
+}
+
+function renderVisualTacografo(plan) {
+  const total = Math.max(1, plan.duracionTotalConTacografoSeg || 1);
+  const numDescansos = (plan.descansosDiarios11hInsertados || 0) + (plan.descansosDiarios9hInsertados || 0);
+  return `
+    <div class="alert ok" style="margin-top:10px;">
+      <strong>Planificación CE 561/2006 certificada:</strong>
+      Conducción <strong>${formatearDuracionTacografo(plan.duracionConduccionPlanificadaSeg)}</strong> ·
+      Pausas 45m: <strong>${plan.pausas45mInsertadas || 0}</strong> ·
+      Descansos diarios: <strong>${numDescansos}</strong> ·
+      Total: <strong>${formatearDuracionTacografo(plan.duracionTotalConTacografoSeg)}</strong>
+    </div>
+    <div class="tacho-bar">
+      ${(plan.bloques || [])
+        .map((b) => {
+          const pct = Math.max(8, (b.duracion_segundos / total) * 100);
+          const lbl = b.tipo_actividad === 'PAUSA_45M'
+            ? '45m'
+            : b.tipo_actividad === 'DESCANSO_DIARIO_11H'
+              ? 'Desc. 11h'
+              : b.tipo_actividad === 'DESCANSO_DIARIO_9H'
+                ? 'Desc. 9h'
+                : formatearDuracionTacografo(b.duracion_segundos).replace(' 00m', '');
+          return `<div class="tacho-seg ${esc(b.tipo_actividad)}" style="width:${pct.toFixed(1)}%;" title="${esc(b.tipo_actividad)} (${formatearDuracionTacografo(b.duracion_segundos)})">
+            ${lbl}
+          </div>`;
+        })
+        .join('')}
+    </div>
+  `;
+}
+
+// =====================================================================
+// VISTA 4: FLOTA CON VALIDACIÓN ESTRICTA DE MATRÍCULA EUROPEA DGT (SPRINT 2)
+// =====================================================================
+async function renderVistaFlota(cont) {
+  const [vehiculos, remolques] = await Promise.all([listarVehiculos(db), listarRemolques(db)]);
+  const esAdmin = sesionActual.rol === 'ROL_ADMIN';
+
+  const nombresConductoresOcupados = [
+    'Carlos Martínez',
+    'Diego Fernández',
+    'Laura Sánchez',
+    'Javier Morales',
+    'Marta Gómez',
+    'Sergio Navarro',
+    'Lucía Herrera',
+    'Raúl Domínguez',
+  ];
+  const obtenerNombreOcupante = (veh, idxFallback = 0) => {
+    if (veh?.conductor_nombre) return `${veh.conductor_nombre} ${veh.conductor_apellidos || ''}`.trim();
+    if (veh?.id_conductor && Number(veh.id_conductor) === Number(sesionActual?.id_usuario)) {
+      return `${sesionActual.nombre} ${sesionActual.apellidos || ''}`.trim();
+    }
+    return nombresConductoresOcupados[Math.abs(Number(veh?.id_vehiculo ?? idxFallback)) % nombresConductoresOcupados.length];
+  };
+
+  const formatoEstadoFlota = (estado, nombreConductor = null) => {
+    const e = String(estado || 'ACTIVO').toUpperCase();
+    if (e === 'ACTIVO') return { label: 'DISPONIBLE', cls: 'ACTIVO' };
+    if (e === 'EN_TALLER' || e === 'TALLER') return { label: 'EN REPARACIÓN', cls: 'ROJO' };
+    if (e === 'EN_REVISION' || e === 'REVISION') return { label: 'EN REVISIÓN', cls: 'AMARILLO' };
+    if (e === 'DOC_PENDIENTE') return { label: 'DOC. PENDIENTE', cls: 'AMARILLO' };
+    if (e === 'OCUPADO') return { label: `OCUPADO (${nombreConductor || 'En ruta'})`, cls: 'INFO' };
+    return { label: e === 'BAJA' ? 'INACTIVO' : e, cls: 'ROJO' };
+  };
+
+  const estadosRemolqueFallback = ['ACTIVO', 'OCUPADO', 'EN_REVISION', 'DOC_PENDIENTE', 'EN_TALLER', 'ACTIVO'];
+  const estadoRemolque = (r, idx) => {
+    if (r.id_vehiculo) {
+      const v = vehiculos.find((x) => x.id_vehiculo === r.id_vehiculo);
+      if (v) return v.estado;
+    }
+    return r.estado || estadosRemolqueFallback[idx % estadosRemolqueFallback.length];
+  };
+
+  const histKey = `tt_3t_flota_hist_${sesionActual.id_usuario}`;
+  let historialFlota = [];
+  try {
+    const rawH = localStorage.getItem(histKey);
+    if (rawH) historialFlota = JSON.parse(rawH);
+  } catch {}
+  if (!esAdmin && historialFlota.length === 0 && vehiculos.length > 0) {
+    const v0 = vehiculos[0];
+    historialFlota = [
+      {
+        fecha: new Date(Date.now() - 2 * 86400000).toISOString().slice(0, 16).replace('T', ' '),
+        vehiculo: `${v0.matricula} — ${v0.marca} ${v0.modelo}`,
+        remolque: remolques[0] ? `${remolques[0].matricula} (${remolques[0].tipo_caja})` : 'Sin remolque',
+        estado: 'Finalizado',
+      },
+    ];
+  }
+
+  const selKey = `tt_3t_flota_sel_${sesionActual.id_usuario}`;
+  let seleccionConductor = { idVehiculo: formRutaActual.idVehiculo || (vehiculos[0]?.id_vehiculo ?? null), idRemolque: null };
+  try {
+    const raw = localStorage.getItem(selKey);
+    if (raw) seleccionConductor = { ...seleccionConductor, ...JSON.parse(raw) };
+  } catch {}
+  const vehSel = vehiculos.find((x) => Number(x.id_vehiculo) === Number(seleccionConductor.idVehiculo)) || vehiculos[0] || null;
+  const remSel = remolques.find((x) => Number(x.id_remolque) === Number(seleccionConductor.idRemolque)) || null;
+  const estVehSel = vehSel ? formatoEstadoFlota(vehSel.estado, obtenerNombreOcupante(vehSel)) : null;
+
+  cont.innerHTML = `
+    ${esAdmin ? `
+    <div class="grid-2">
+      <div class="card">
+        <h3><span>Alta de Cabeza Tractora</span><span class="pill INFO">Formato europeo (máx. serie ${SERIE_MAXIMA_ACTUAL_DGT})</span></h3>
+        <form id="form-vehiculo" novalidate>
+          <div class="form-grid">
+            <div class="field">
+              <label for="v-mat">Matrícula europea (4 números + 3 consonantes)</label>
+              <input id="v-mat" placeholder="Ej. 5120 MCD" />
+              <span id="v-mat-hint" class="field-hint info">Sin vocales, Ñ ni Q · Serie emitida ≤ ${SERIE_MAXIMA_ACTUAL_DGT}.</span>
+            </div>
+            <div class="field">
+              <label for="v-marca">Marca</label>
+              <input id="v-marca" value="Mercedes-Benz" />
+            </div>
+            <div class="field">
+              <label for="v-modelo">Modelo</label>
+              <input id="v-modelo" value="Actros 1848" />
+            </div>
+            <div class="field">
+              <label for="v-mma">MMA (toneladas)</label>
+              <input id="v-mma" type="number" value="40" />
+            </div>
+            <div class="field">
+              <label for="v-km">Kilómetros actuales</label>
+              <input id="v-km" type="number" value="45200" />
+            </div>
+            <div class="field">
+              <label for="v-cons">Consumo medio (L/100 km)</label>
+              <input id="v-cons" type="number" step="0.1" value="29.5" />
+            </div>
+          </div>
+          <div id="veh-feedback"></div>
+          <div class="btn-row">
+            <button type="submit" class="btn primary">Registrar Tractora</button>
+          </div>
+        </form>
+      </div>
+
+      <div class="card">
+        <h3><span>Alta de Semirremolque</span><span class="pill INFO">Prefijo R + 4 números + 3 letras</span></h3>
+        <form id="form-remolque" novalidate>
+          <div class="form-grid">
+            <div class="field">
+              <label for="r-mat">Matrícula Semirremolque (ej. R-4020-MCD)</label>
+              <input id="r-mat" placeholder="R-4020-MCD" />
+              <span id="r-mat-hint" class="field-hint info">Mismas reglas DGT sin vocales ni series futuras.</span>
+            </div>
+            <div class="field">
+              <label for="r-tipo">Tipo de caja</label>
+              <select id="r-tipo">
+                <option value="FRIGORIFICO">FRIGORIFICO</option>
+                <option value="LONA">LONA</option>
+                <option value="FURGON">FURGON</option>
+                <option value="CISTERNA">CISTERNA</option>
+                <option value="PLATAFORMA">PLATAFORMA</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="r-carga">Carga máxima (t)</label>
+              <input id="r-carga" type="number" value="25" />
+            </div>
+            <div class="field">
+              <label for="r-veh">Vincular a Tractora</label>
+              <select id="r-veh">
+                <option value="">(Sin vincular)</option>
+                ${vehiculos
+                  .filter((v) => v.activo)
+                  .map((v) => `<option value="${v.id_vehiculo}">${esc(v.matricula)} — ${esc(v.marca)}</option>`)
+                  .join('')}
+              </select>
+            </div>
+          </div>
+          <div id="rem-feedback"></div>
+          <div class="btn-row">
+            <button type="submit" class="btn primary">Registrar Semirremolque</button>
+          </div>
+        </form>
+      </div>
+    </div>
+    ` : `
+    <div class="card">
+      <h3>
+        <span>Seleccionar Mi Vehículo y Semirremolque</span>
+        <span class="pill INFO">Modo Conductor (solo selección)</span>
+      </h3>
+      <form id="form-sel-flota">
+        <div class="form-grid">
+          <div class="field">
+            <label for="sel-veh">Cabeza Tractora en uso</label>
+            <select id="sel-veh">
+              ${vehiculos.map((v, idx) => {
+                const st = formatoEstadoFlota(v.estado, obtenerNombreOcupante(v, idx));
+                const selected = vehSel && Number(v.id_vehiculo) === Number(vehSel.id_vehiculo) ? 'selected' : '';
+                return `<option value="${v.id_vehiculo}" ${selected}>${esc(v.matricula)} — ${esc(v.marca)} ${esc(v.modelo)} [${st.label}]</option>`;
+              }).join('')}
+            </select>
+          </div>
+          <div class="field">
+            <label for="sel-rem">Semirremolque en uso</label>
+            <select id="sel-rem">
+              <option value="">(Sin semirremolque)</option>
+              ${remolques.map((r, idx) => {
+                const vLink = r.id_vehiculo ? vehiculos.find((x) => x.id_vehiculo === r.id_vehiculo) : null;
+                const st = formatoEstadoFlota(estadoRemolque(r, idx), obtenerNombreOcupante(vLink, idx));
+                const selected = remSel && Number(r.id_remolque) === Number(remSel.id_remolque) ? 'selected' : '';
+                return `<option value="${r.id_remolque}" ${selected}>${esc(r.matricula)} — ${esc(r.tipo_caja)} (${r.carga_max} t) [${st.label}]</option>`;
+              }).join('')}
+            </select>
+          </div>
+        </div>
+        <div id="sel-flota-feedback" style="margin-top:8px;">
+          ${vehSel ? `<div class="alert ${estVehSel.cls === 'ACTIVO' ? 'ok' : ''}">Tractora seleccionada: <strong>${esc(vehSel.matricula)}</strong> (${esc(vehSel.marca)} ${esc(vehSel.modelo)}) · Estado: <strong>${estVehSel.label}</strong>${remSel ? ` · Remolque: <strong>${esc(remSel.matricula)}</strong> (${esc(remSel.tipo_caja)})` : ''}</div>` : ''}
+        </div>
+        <div class="btn-row">
+          <button type="submit" class="btn primary">Guardar selección</button>
+        </div>
+      </form>
+    </div>
+
+    <div class="card">
+      <h3>
+        <span>Historial de Vehículos Utilizados (${historialFlota.length})</span>
+        <span class="pill VERDE">Mi registro de flota</span>
+      </h3>
+      <div class="table-wrap" style="max-height:190px;overflow-y:auto;">
+        <table class="tbl">
+          <thead><tr><th>Fecha / Hora</th><th>Cabeza Tractora</th><th>Semirremolque</th><th>Estado</th></tr></thead>
+          <tbody>
+            ${historialFlota
+              .map(
+                (h) => `<tr>
+              <td><code>${esc(h.fecha)}</code></td>
+              <td><strong>${esc(h.vehiculo)}</strong></td>
+              <td>${esc(h.remolque)}</td>
+              <td><span class="pill ${h.estado === 'En uso' ? 'INFO' : 'ACTIVO'}">${esc(h.estado)}</span></td>
+            </tr>`
+              )
+              .join('')}
+          </tbody>
+        </table>
+      </div>
+    </div>
+    `}
+
+    <div class="grid-2">
+      <div class="card">
+        <h3>Parque de Cabezas Tractoras (${vehiculos.length})</h3>
+        <div class="table-wrap">
+          <table class="tbl">
+            <thead><tr><th>Matrícula</th><th>Vehículo</th><th>MMA</th><th>Odómetro</th><th>Estado</th></tr></thead>
+            <tbody>
+              ${vehiculos
+                .map((v, idx) => {
+                  const st = formatoEstadoFlota(v.estado, obtenerNombreOcupante(v, idx));
+                  const esMia = !esAdmin && vehSel && Number(v.id_vehiculo) === Number(vehSel.id_vehiculo);
+                  return `<tr${esMia ? ' style="background:rgba(56,189,248,0.08);"' : ''}>
+                <td><strong><code>${esc(v.matricula)}</code></strong>${esMia ? ' <span class="pill INFO">En uso</span>' : ''}</td>
+                <td>${esc(v.marca)} ${esc(v.modelo)}</td>
+                <td>${v.mma} t</td>
+                <td>${Number(v.km_actuales).toLocaleString('es-ES')} km</td>
+                <td><span class="pill ${st.cls}">${st.label}</span></td>
+              </tr>`;
+                })
+                .join('')}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>Inventario de Semirremolques (${remolques.length})</h3>
+        <div class="table-wrap">
+          <table class="tbl">
+            <thead><tr><th>Matrícula</th><th>Caja</th><th>Carga máx.</th><th>Tractora</th><th>Estado</th></tr></thead>
+            <tbody>
+              ${remolques
+                .map((r, idx) => {
+                  const v = vehiculos.find((x) => x.id_vehiculo === r.id_vehiculo);
+                  const st = formatoEstadoFlota(estadoRemolque(r, idx), obtenerNombreOcupante(v, idx));
+                  const esMio = !esAdmin && remSel && Number(r.id_remolque) === Number(remSel.id_remolque);
+                  return `<tr${esMio ? ' style="background:rgba(56,189,248,0.08);"' : ''}>
+                    <td><strong><code>${esc(r.matricula)}</code></strong>${esMio ? ' <span class="pill INFO">En uso</span>' : ''}</td>
+                    <td>${esc(r.tipo_caja)}</td>
+                    <td>${r.carga_max} t</td>
+                    <td>${v ? esc(v.matricula) : '<span style="color:#64748b;">Libre</span>'}</td>
+                    <td><span class="pill ${st.cls}">${st.label}</span></td>
+                  </tr>`;
+                })
+                .join('')}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  `;
+
+  if (!esAdmin) {
+    const formSel = document.getElementById('form-sel-flota');
+    if (formSel) {
+      formSel.addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const idVeh = Number(document.getElementById('sel-veh').value);
+        const idRemRaw = document.getElementById('sel-rem').value;
+        const idRem = idRemRaw ? Number(idRemRaw) : null;
+        formRutaActual.idVehiculo = idVeh;
+        try {
+          localStorage.setItem(selKey, JSON.stringify({ idVehiculo: idVeh, idRemolque: idRem }));
+          const vObj = vehiculos.find((x) => Number(x.id_vehiculo) === idVeh);
+          const rObj = idRem ? remolques.find((x) => Number(x.id_remolque) === idRem) : null;
+          const prevHist = historialFlota.map((h) => ({ ...h, estado: 'Finalizado' }));
+          prevHist.unshift({
+            fecha: new Date().toISOString().slice(0, 16).replace('T', ' '),
+            vehiculo: vObj ? `${vObj.matricula} — ${vObj.marca} ${vObj.modelo}` : `VEH #${idVeh}`,
+            remolque: rObj ? `${rObj.matricula} (${rObj.tipo_caja})` : 'Sin remolque',
+            estado: 'En uso',
+          });
+          localStorage.setItem(histKey, JSON.stringify(prevHist.slice(0, 30)));
+        } catch {}
+        await registrarIncidenciaAuditoria(
+          db,
+          {
+            tipo_incidencia: 'NUEVO_VEHICULO',
+            entidad: 'vehiculo',
+            accion: 'UPDATE',
+            id_registro: idVeh,
+            resultado: 'EXITO',
+            motivo: 'Selección de vehículo/remolque por el conductor',
+            ip_publica: ipPublicaCliente,
+            datos_introducidos: { id_vehiculo: idVeh, id_remolque: idRem },
+          },
+          sesionActual
+        );
+        await renderVistaFlota(cont);
+      });
+    }
+    return;
+  }
+
+  const vMat = document.getElementById('v-mat');
+  const vMatHint = document.getElementById('v-mat-hint');
+  vMat.addEventListener('input', () => {
+    if (!vMat.value.trim()) {
+      vMat.className = '';
+      vMatHint.className = 'field-hint info';
+      vMatHint.textContent = `Sin vocales (A,E,I,O,U), Ñ ni Q · Serie ≤ ${SERIE_MAXIMA_ACTUAL_DGT}.`;
+      return;
+    }
+    const r = validarMatriculaEuropeaES(vMat.value, { tipo: 'TRACTORA' });
+    vMat.className = r.valido ? 'is-valid' : 'is-invalid';
+    vMatHint.className = r.valido ? 'field-hint ok' : 'field-hint err';
+    vMatHint.textContent = r.valido ? `✓ Matrícula DGT válida: ${r.normalizado}` : `✕ ${r.error}`;
+  });
+
+  cont.querySelectorAll('[data-mat-demo]').forEach((b) => {
+    b.addEventListener('click', () => {
+      vMat.value = b.dataset.matDemo;
+      vMat.dispatchEvent(new Event('input'));
+    });
+  });
+
+  const rMat = document.getElementById('r-mat');
+  const rMatHint = document.getElementById('r-mat-hint');
+  rMat.addEventListener('input', () => {
+    if (!rMat.value.trim()) {
+      rMat.className = '';
+      rMatHint.className = 'field-hint info';
+      rMatHint.textContent = 'Mismas reglas DGT sin vocales ni series futuras.';
+      return;
+    }
+    const r = validarMatriculaEuropeaES(rMat.value, { tipo: 'REMOLQUE' });
+    rMat.className = r.valido ? 'is-valid' : 'is-invalid';
+    rMatHint.className = r.valido ? 'field-hint ok' : 'field-hint err';
+    rMatHint.textContent = r.valido ? `✓ Matrícula remolque válida: ${r.normalizado}` : `✕ ${r.error}`;
+  });
+
+  document.getElementById('form-vehiculo').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const fb = document.getElementById('veh-feedback');
+    const payloadVehiculo = {
+      matricula: vMat.value,
+      marca: document.getElementById('v-marca').value,
+      modelo: document.getElementById('v-modelo').value,
+      mma: Number(document.getElementById('v-mma').value),
+      km_actuales: Number(document.getElementById('v-km').value),
+      consumo_medio: Number(document.getElementById('v-cons').value),
+    };
+    try {
+      const creado = await crearVehiculoAuditado(
+        db,
+        sesionActual,
+        payloadVehiculo,
+        { validacionEstricta: true }
+      );
+      fb.innerHTML = `<div class="alert ok">Tractora <strong>${esc(creado.matricula)}</strong> registrada correctamente.</div>`;
+      await renderVistaFlota(cont);
+    } catch (err) {
+      await registrarIncidenciaAuditoria(
+        db,
+        {
+          tipo_incidencia: 'MATRICULA_ERRONEA',
+          entidad: 'vehiculo',
+          accion: 'INSERT',
+          resultado: 'ERROR',
+          motivo: err.message,
+          ip_publica: ipPublicaCliente,
+          datos_introducidos: payloadVehiculo,
+        },
+        sesionActual
+      );
+      fb.innerHTML = `<div class="alert err"><strong>Registro rechazado:</strong> ${esc(err.message)}</div>`;
+    }
+  });
+
+  document.getElementById('form-remolque').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const fb = document.getElementById('rem-feedback');
+    const idVeh = document.getElementById('r-veh').value ? Number(document.getElementById('r-veh').value) : null;
+    const payloadRemolque = {
+      matricula: rMat.value,
+      tipo_caja: document.getElementById('r-tipo').value,
+      carga_max: Number(document.getElementById('r-carga').value),
+      id_vehiculo: idVeh,
+    };
+    try {
+      const creado = await crearRemolqueAuditado(
+        db,
+        sesionActual,
+        payloadRemolque,
+        { validacionEstricta: true }
+      );
+      if (idVeh) {
+        await vincularRemolqueATractora(db, idVeh, creado.id_remolque, { reemplazarPrevio: true, sesion: sesionActual });
+      }
+      await renderVistaFlota(cont);
+    } catch (err) {
+      await registrarIncidenciaAuditoria(
+        db,
+        {
+          tipo_incidencia: 'MATRICULA_ERRONEA',
+          entidad: 'remolque',
+          accion: 'INSERT',
+          resultado: 'ERROR',
+          motivo: err.message,
+          ip_publica: ipPublicaCliente,
+          datos_introducidos: payloadRemolque,
+        },
+        sesionActual
+      );
+      fb.innerHTML = `<div class="alert err"><strong>Registro rechazado:</strong> ${esc(err.message)}</div>`;
+    }
+  });
+}
+
+// =====================================================================
+// VISTA 5: SEMÁFORO DOCUMENTAL (SPRINT 2 · CRUD 08 + PANEL REACTIVO)
+// =====================================================================
+async function renderVistaDocumentos(cont) {
+  await sincronizarSemaforosEnBaseDatos(db);
+  const [vehiculos, remolques] = await Promise.all([
+    listarVehiculos(db, { soloActivos: true }),
+    listarRemolques(db),
+  ]);
+  const panel = new PanelSemaforoDocumental();
+  await panel.cargarDesdeDB(db);
+  panel.filtrarPorEstado(estadoDocFiltro);
+  const vista = panel.obtenerVista();
+  const esAdmin = sesionActual.rol === 'ROL_ADMIN';
+
+  const calcularDiasDoc = (fechaIso) => {
+    if (!fechaIso) return null;
+    const hoy = new Date();
+    const utcHoy = Date.UTC(hoy.getUTCFullYear(), hoy.getUTCMonth(), hoy.getUTCDate());
+    const [y, m, day] = String(fechaIso).slice(0, 10).split('-').map(Number);
+    if (!y || !m || !day) return null;
+    return Math.round((Date.UTC(y, m - 1, day) - utcHoy) / 86400000);
+  };
+
+  const IMAGENES_DOC = {
+    'REV-TACO-7390': '/src/assets/docs/rev-taco-7390.jpg',
+    'ITV-MU-2026-4821': '/src/assets/docs/itv-mu-2026-4821.jpg',
+    'POL-RC-902184': '/src/assets/docs/pol-rc-902184.jpg',
+  };
+  const obtenerImagenDoc = (doc) => {
+    if (IMAGENES_DOC[doc.numero_poliza_o_doc]) return IMAGENES_DOC[doc.numero_poliza_o_doc];
+    if (doc.tipo_documento === 'TACOGRAFO_CALIBRACION') return '/src/assets/docs/rev-taco-7390.jpg';
+    if (doc.tipo_documento === 'ITV') return '/src/assets/docs/itv-mu-2026-4821.jpg';
+    if (doc.tipo_documento === 'SEGURO') return '/src/assets/docs/pol-rc-902184.jpg';
+    return null;
+  };
+
+  cont.innerHTML = `
+    <div class="kpi-grid">
+      <div class="kpi-card red"><div class="kpi-val">${vista.contadoresGlobales.rojo}</div><div class="kpi-lbl">Documentos VENCIDOS (ROJO)</div></div>
+      <div class="kpi-card amber"><div class="kpi-val">${vista.contadoresGlobales.amarillo}</div><div class="kpi-lbl">Próximos &lt; 30 días (AMARILLO)</div></div>
+      <div class="kpi-card green"><div class="kpi-val">${vista.contadoresGlobales.verde}</div><div class="kpi-lbl">Vigentes ≥ 30 días (VERDE)</div></div>
+      <div class="kpi-card"><div class="kpi-val">${vista.contadoresGlobales.total}</div><div class="kpi-lbl">Total documentos activos</div></div>
+    </div>
+
+    <div class="grid-60-40">
+      <div class="card">
+        <h3>
+          <span>Control de Documentación y Vencimientos</span>
+          <div class="btn-row" style="margin:0;">
+            ${['TODOS', 'ROJO', 'AMARILLO', 'VERDE']
+              .map((st) => `<button type="button" class="btn sm ${estadoDocFiltro === st ? 'primary' : ''}" data-doc-filtro="${st}">${st}</button>`)
+              .join('')}
+          </div>
+        </h3>
+        <div class="table-wrap">
+          <table class="tbl">
+            <thead><tr><th>Vehículo</th><th>Tipo</th><th style="text-align:center;">Img</th><th>Nº Documento</th><th>Caducidad</th><th>Semáforo</th><th>Acción</th></tr></thead>
+            <tbody>
+              ${vista.documentosVisibles
+                .map((d) => {
+                  const dias = d.dias_restantes ?? calcularDiasDoc(d.fecha_vencimiento);
+                  let diasLabel = '—';
+                  let diasClase = 'verde';
+                  if (dias !== null) {
+                    if (dias < 0) {
+                      diasLabel = `Caducado hace ${Math.abs(dias)} ${Math.abs(dias) === 1 ? 'día' : 'días'}`;
+                      diasClase = 'rojo';
+                    } else if (dias === 0) {
+                      diasLabel = 'Caduca hoy';
+                      diasClase = 'rojo';
+                    } else if (dias < 30) {
+                      diasLabel = `Caduca en ${dias} ${dias === 1 ? 'día' : 'días'}`;
+                      diasClase = 'amarillo';
+                    } else {
+                      diasLabel = `Vigente · ${dias} días`;
+                      diasClase = 'verde';
+                    }
+                  }
+                  const imgUrl = obtenerImagenDoc(d);
+                  const matRem = d.id_remolque ? (remolques.find((r) => Number(r.id_remolque) === Number(d.id_remolque))?.matricula || `REM #${d.id_remolque}`) : null;
+                  const unidadLbl = d.vehiculo_matricula || matRem || '—';
+                  return `<tr>
+                <td><code>${esc(unidadLbl)}</code>${matRem && !d.vehiculo_matricula ? ' <span class="pill INFO">Rem</span>' : ''}</td>
+                <td><strong>${esc(d.tipo_documento)}</strong></td>
+                <td style="text-align:center;width:54px;">
+                  ${imgUrl ? `<button type="button" class="doc-img-btn" title="Ver documento escaneado" data-ver-doc-img="${esc(imgUrl)}" data-ver-doc-titulo="${esc(`${d.tipo_documento} · ${d.numero_poliza_o_doc || ''} (${unidadLbl})`)}">📷</button>` : '—'}
+                </td>
+                <td><code>${esc(d.numero_poliza_o_doc || '—')}</code></td>
+                <td>
+                  <div class="doc-exp-date">${esc(d.fecha_vencimiento)}</div>
+                  <div class="doc-exp-badge ${diasClase}">${diasLabel}</div>
+                </td>
+                <td><span class="pill ${esc(d.estado_visual)}">${esc(d.estado_visual)}</span></td>
+                <td>${esAdmin ? `<div class="btn-row" style="margin:0;gap:4px;">
+                  <button type="button" class="btn sm" data-editar-doc="${d.id_documento}">Editar</button>
+                  <button type="button" class="btn sm danger" data-borrar-doc="${d.id_documento}">Borrar</button>
+                  <button type="button" class="btn sm green" data-renovar-doc="${d.id_documento}">+1 año</button>
+                </div>` : 'Solo lectura'}</td>
+              </tr>`;
+                })
+                .join('')}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3 id="doc-form-title">Registrar Documento Legal</h3>
+        <form id="form-doc">
+          <input type="hidden" id="d-id" value="" />
+          <div class="field">
+            <label>Vehículo o Semirremolque</label>
+            <select id="d-veh">
+              <optgroup label="Cabezas Tractoras">
+                ${vehiculos.map((v) => `<option value="veh:${v.id_vehiculo}">${esc(v.matricula)} — ${esc(v.marca)} ${esc(v.modelo || '')}</option>`).join('')}
+              </optgroup>
+              ${remolques.length > 0 ? `<optgroup label="Semirremolques">
+                ${remolques.map((r) => `<option value="rem:${r.id_remolque}">${esc(r.matricula)} — ${esc(r.tipo_caja)} (${r.carga_max} t)</option>`).join('')}
+              </optgroup>` : ''}
+            </select>
+          </div>
+          <div class="field">
+            <label>Tipo de documento</label>
+            <select id="d-tipo">
+              <option value="ITV">ITV</option>
+              <option value="SEGURO">SEGURO</option>
+              <option value="TARJETA_TRANSPORTE">TARJETA_TRANSPORTE</option>
+              <option value="CAP">CAP</option>
+              <option value="ADR">ADR</option>
+              <option value="TACOGRAFO_CALIBRACION">TACOGRAFO_CALIBRACION</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>Número de póliza / documento</label>
+            <input id="d-num" value="DOC-2026-099" />
+          </div>
+          <div class="field">
+            <label>Fecha de vencimiento</label>
+            <input id="d-fecha" type="date" value="${isoDiasDesdeHoy(15)}" />
+          </div>
+          <div id="doc-feedback"></div>
+          <div class="btn-row">
+            <button type="submit" class="btn primary" id="d-submit-btn" ${esAdmin ? '' : 'disabled'}>Guardar Documento</button>
+            <button type="button" class="btn sm hidden" id="d-cancel-btn">Cancelar edición</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  `;
+
+  cont.querySelectorAll('[data-ver-doc-img]').forEach((b) => {
+    b.addEventListener('click', () => {
+      const url = b.dataset.verDocImg;
+      const titulo = b.dataset.verDocTitulo || 'Documento';
+      const modal = document.createElement('div');
+      modal.className = 'doc-modal-backdrop';
+      modal.innerHTML = `
+        <div class="doc-modal-card">
+          <div class="doc-modal-head">
+            <strong>${esc(titulo)}</strong>
+            <button type="button" class="btn sm danger" id="doc-modal-close">Cerrar ✕</button>
+          </div>
+          <div class="doc-modal-body">
+            <img src="${esc(url)}" alt="${esc(titulo)}" />
+          </div>
+        </div>
+      `;
+      modal.addEventListener('click', (ev) => {
+        if (ev.target === modal || ev.target.id === 'doc-modal-close') modal.remove();
+      });
+      document.body.appendChild(modal);
+    });
+  });
+
+  cont.querySelectorAll('[data-doc-filtro]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      estadoDocFiltro = b.dataset.docFiltro;
+      await renderVistaDocumentos(cont);
+    });
+  });
+
+  cont.querySelectorAll('[data-renovar-doc]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      await renovarDocumento(db, Number(b.dataset.renovarDoc), isoDiasDesdeHoy(365));
+      await renderVistaDocumentos(cont);
+    });
+  });
+
+  cont.querySelectorAll('[data-editar-doc]').forEach((b) => {
+    b.addEventListener('click', () => {
+      const id = Number(b.dataset.editarDoc);
+      const doc = vista.documentosVisibles.find((x) => Number(x.id_documento) === id);
+      if (!doc) return;
+      document.getElementById('d-id').value = String(doc.id_documento);
+      document.getElementById('d-veh').value = doc.id_remolque ? `rem:${doc.id_remolque}` : `veh:${doc.id_vehiculo}`;
+      document.getElementById('d-tipo').value = doc.tipo_documento;
+      document.getElementById('d-num').value = doc.numero_poliza_o_doc || '';
+      document.getElementById('d-fecha').value = String(doc.fecha_vencimiento || '').slice(0, 10);
+      document.getElementById('doc-form-title').textContent = `Editar Documento #${doc.id_documento}`;
+      document.getElementById('d-submit-btn').textContent = 'Guardar Cambios';
+      document.getElementById('d-cancel-btn').classList.remove('hidden');
+      document.getElementById('doc-feedback').innerHTML = '';
+    });
+  });
+
+  cont.querySelectorAll('[data-borrar-doc]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      const id = Number(b.dataset.borrarDoc);
+      if (!window.confirm(`¿Seguro que deseas borrar el documento #${id}?`)) return;
+      const doc = vista.documentosVisibles.find((x) => Number(x.id_documento) === id);
+      await db.ejecutar(`DELETE FROM documento WHERE id_documento = ${id};`);
+      await registrarIncidenciaAuditoria(
+        db,
+        {
+          tipo_incidencia: 'TALLER_DOCS',
+          entidad: 'documento',
+          accion: 'DELETE',
+          id_registro: id,
+          resultado: 'EXITO',
+          motivo: `Documento #${id} (${doc?.tipo_documento || ''}) eliminado`,
+          ip_publica: ipPublicaCliente,
+          datos_introducidos: doc ? { tipo_documento: doc.tipo_documento, numero: doc.numero_poliza_o_doc, fecha_vencimiento: doc.fecha_vencimiento } : { id_documento: id },
+        },
+        sesionActual
+      );
+      await renderVistaDocumentos(cont);
+    });
+  });
+
+  const cancelBtn = document.getElementById('d-cancel-btn');
+  if (cancelBtn) {
+    cancelBtn.addEventListener('click', () => {
+      document.getElementById('d-id').value = '';
+      document.getElementById('doc-form-title').textContent = 'Registrar Documento Legal';
+      document.getElementById('d-submit-btn').textContent = 'Guardar Documento';
+      cancelBtn.classList.add('hidden');
+      document.getElementById('doc-feedback').innerHTML = '';
+    });
+  }
+
+  document.getElementById('form-doc').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const idEdit = document.getElementById('d-id').value;
+    const fechaInput = document.getElementById('d-fecha');
+    const resFecha = ajustarFechaValida(fechaInput.value);
+    if (!resFecha.valido) {
+      document.getElementById('doc-feedback').innerHTML = `<div class="alert err">${esc(resFecha.error)}</div>`;
+      return;
+    }
+    if (resFecha.ajustada) fechaInput.value = resFecha.normalizado;
+    const rawTarget = String(document.getElementById('d-veh').value || '');
+    const esRemolque = rawTarget.startsWith('rem:');
+    const targetId = Number(rawTarget.replace(/^(veh|rem):/, ''));
+    const payload = {
+      id_vehiculo: esRemolque ? null : targetId,
+      id_remolque: esRemolque ? targetId : null,
+      tipo_documento: document.getElementById('d-tipo').value,
+      numero_poliza_o_doc: document.getElementById('d-num').value,
+      fecha_vencimiento: resFecha.normalizado,
+    };
+    const sqlEsc = (v) => (v == null ? 'NULL' : `'${String(v).replace(/'/g, "''")}'`);
+    try {
+      if (idEdit) {
+        await db.ejecutar(
+          `UPDATE documento SET id_vehiculo = ${payload.id_vehiculo ?? 'NULL'}, id_remolque = ${payload.id_remolque ?? 'NULL'}, tipo_documento = ${sqlEsc(payload.tipo_documento)}, numero_poliza_o_doc = ${sqlEsc(payload.numero_poliza_o_doc)}, fecha_vencimiento = ${sqlEsc(payload.fecha_vencimiento)} WHERE id_documento = ${Number(idEdit)};`
+        );
+        await registrarIncidenciaAuditoria(
+          db,
+          {
+            tipo_incidencia: 'TALLER_DOCS',
+            entidad: 'documento',
+            accion: 'UPDATE',
+            id_registro: Number(idEdit),
+            resultado: 'EXITO',
+            motivo: `Documento #${idEdit} actualizado`,
+            ip_publica: ipPublicaCliente,
+            datos_introducidos: payload,
+          },
+          sesionActual
+        );
+      } else {
+        await crearDocumentoAuditado(db, sesionActual, payload);
+      }
+      await renderVistaDocumentos(cont);
+    } catch (err) {
+      document.getElementById('doc-feedback').innerHTML = `<div class="alert err">${esc(err.message)}</div>`;
+    }
+  });
+}
+
+// =====================================================================
+// VISTA 6: MANTENIMIENTO PREVENTIVO Y ÓRDENES DE TALLER (SPRINT 3)
+// =====================================================================
+async function renderVistaTaller(cont) {
+  const [ordenes, vehiculos, alertasFlota, rutas] = await Promise.all([
+    listarMantenimientos(db),
+    listarVehiculos(db),
+    evaluarAlertasFlota(db),
+    listarRutas(db),
+  ]);
+  const esAdmin = sesionActual.rol === 'ROL_ADMIN';
+  const v1 = vehiculos[0];
+  const resumenCostes = v1 ? await resumirCostesTallerVehiculo(db, v1.id_vehiculo) : null;
+
+  cont.innerHTML = `
+    <div class="grid-60-40">
+      <div class="card">
+        <h3>
+          <span>Órdenes de Mantenimiento y Taller</span>
+          ${rutas[0] ? `<button type="button" class="btn sm amber" id="btn-sim-ruta-km">Completar ruta #${rutas[0].id_ruta} (+${Math.round(rutas[0].distancia_km)} km)</button>` : ''}
+        </h3>
+        <div id="taller-feedback"></div>
+        <div class="table-wrap">
+          <table class="tbl">
+            <thead><tr><th>ID</th><th>Vehículo</th><th>Descripción</th><th>Umbral</th><th>Estado</th><th>Acciones</th></tr></thead>
+            <tbody>
+              ${ordenes
+                .map((m) => {
+                  const v = vehiculos.find((x) => x.id_vehiculo === m.id_vehiculo);
+                  return `<tr>
+                    <td>#${m.id_mantenimiento}</td>
+                    <td><code>${esc(v ? v.matricula : m.id_vehiculo)}</code> (${v ? Number(v.km_actuales).toLocaleString('es-ES') : 0} km)</td>
+                    <td>${esc(m.descripcion)}</td>
+                    <td>${m.km_programado ? `${Number(m.km_programado).toLocaleString('es-ES')} km` : esc(m.fecha_programada || '—')}</td>
+                    <td><span class="pill ${esc(m.estado)}">${esc(m.estado)}</span></td>
+                    <td>
+                      ${
+                        esAdmin && m.estado === 'PROGRAMADO'
+                          ? `<button type="button" class="btn sm amber" data-taller-in="${m.id_mantenimiento}">Ingresar Taller</button>`
+                          : esAdmin && m.estado === 'EN_TALLER'
+                            ? `<button type="button" class="btn sm green" data-taller-close="${m.id_mantenimiento}" data-taller-km="${(v?.km_actuales || 0) + 50}">Cerrar + IVA</button>`
+                            : m.estado === 'COMPLETADO'
+                              ? `<strong>${Number(m.coste || 0).toFixed(2)} €</strong>`
+                              : '—'
+                      }
+                    </td>
+                  </tr>`;
+                })
+                .join('')}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>Alertas Preventivas Activas (${alertasFlota.totalAlertas})</h3>
+        ${
+          alertasFlota.alertas.length === 0
+            ? '<div class="alert ok">Toda la flota está al día sin mantenimientos urgentes.</div>'
+            : alertasFlota.alertas
+                .map(
+                  (a) => `<div class="alert ${a.nivel === 'VENCIDO' ? 'err' : 'warn'}">
+                <span class="pill ${esc(a.nivel)}">${esc(a.nivel)}</span>
+                <strong>${esc(a.vehiculo_matricula || `Vehículo #${a.id_vehiculo}`)}</strong> — ${esc(a.mensaje || a.descripcion || 'Revisión preventiva')}
+                ${a.km_restantes != null ? ` (restan <strong>${Math.round(a.km_restantes)} km</strong>)` : ''}
+              </div>`
+                )
+                .join('')
+        }
+
+        <h3 style="margin-top:14px;">Programar Nueva Orden</h3>
+        <form id="form-taller">
+          <div class="form-grid">
+            <div class="field">
+              <label>Vehículo</label>
+              <select id="t-veh">${vehiculos.map((v) => `<option value="${v.id_vehiculo}">${esc(v.matricula)}</option>`).join('')}</select>
+            </div>
+            <div class="field">
+              <label>Tipo</label>
+              <select id="t-tipo">
+                <option value="PREVENTIVO">PREVENTIVO</option>
+                <option value="FRENOS">FRENOS</option>
+                <option value="NEUMATICOS">NEUMATICOS</option>
+                <option value="ACEITE_FILTROS">ACEITE_FILTROS</option>
+                <option value="CORRECTIVO">CORRECTIVO</option>
+              </select>
+            </div>
+            <div class="field full">
+              <label>Descripción</label>
+              <input id="t-desc" value="Revisión preventiva sistema AdBlue y neumáticos" />
+            </div>
+            <div class="field">
+              <label>Km programado</label>
+              <input id="t-km" type="number" value="155000" />
+            </div>
+            <div class="field">
+              <label>Fecha programada</label>
+              <input id="t-fecha" type="date" value="${isoDiasDesdeHoy(30)}" />
+            </div>
+          </div>
+          <div class="btn-row">
+            <button type="submit" class="btn primary" ${esAdmin ? '' : 'disabled'}>Crear Orden Preventiva</button>
+          </div>
+        </form>
+        ${resumenCostes ? `<div class="alert" style="margin-top:10px;">Coste acumulado ${esc(v1.matricula)}: <strong>${Number(resumenCostes.costeTotal || 0).toFixed(2)} €</strong> (${resumenCostes.ordenesCompletadas || 0} órdenes cerradas).</div>` : ''}
+      </div>
+    </div>
+  `;
+
+  const btnSim = document.getElementById('btn-sim-ruta-km');
+  if (btnSim && rutas[0]) {
+    btnSim.addEventListener('click', async () => {
+      try {
+        const res = await procesarRutaCompletadaYNotificarMantenimiento(db, rutas[0].id_ruta, { sesion: sesionActual });
+        document.getElementById('taller-feedback').innerHTML = `<div class="alert ok">Odómetro actualizado a <strong>${res.kmNuevo} km</strong>. Alertas detectadas: <strong>${res.totalNotificaciones}</strong>.</div>`;
+        await renderVistaTaller(cont);
+      } catch (err) {
+        document.getElementById('taller-feedback').innerHTML = `<div class="alert err">${esc(err.message)}</div>`;
+      }
+    });
+  }
+
+  cont.querySelectorAll('[data-taller-in]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      await actualizarMantenimientoAuditado(db, sesionActual, Number(b.dataset.tallerIn), { estado: 'EN_TALLER' });
+      await renderVistaTaller(cont);
+    });
+  });
+
+  cont.querySelectorAll('[data-taller-close]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      const kmNuevo = Number(b.dataset.tallerKm);
+      await cerrarOrdenTallerAuditado(db, sesionActual, Number(b.dataset.tallerClose), {
+        mano_obra: 180,
+        iva_porcentaje: 21,
+        piezas: [
+          { nombre: 'Filtro aceite motor', cantidad: 1, precio_unitario: 48 },
+          { nombre: 'Aceite sintético 10W40 (20L)', cantidad: 2, precio_unitario: 95 },
+        ],
+        km_ejecucion: kmNuevo,
+        proximo_km: kmNuevo + 30000,
+        restaurar_vehiculo_activo: true,
+        programar_siguiente: true,
+      });
+      await renderVistaTaller(cont);
+    });
+  });
+
+  document.getElementById('form-taller').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const tFechaEl = document.getElementById('t-fecha');
+    const resFechaT = tFechaEl?.value ? ajustarFechaValida(tFechaEl.value) : { valido: true, normalizado: null };
+    if (tFechaEl?.value && resFechaT.valido && resFechaT.ajustada) {
+      tFechaEl.value = resFechaT.normalizado;
+    }
+    await crearMantenimientoAuditado(db, sesionActual, {
+      id_vehiculo: Number(document.getElementById('t-veh').value),
+      tipo: document.getElementById('t-tipo').value,
+      descripcion: document.getElementById('t-desc').value,
+      km_programado: Number(document.getElementById('t-km').value),
+      fecha_programada: resFechaT.normalizado || tFechaEl.value,
+    });
+    await renderVistaTaller(cont);
+  });
+}
+
+// =====================================================================
+// VISTA 7: ORGANIZACIÓN (CIF AEAT) Y USUARIOS (DNI/NIE + EMAIL) (SPRINT 1 ADMIN)
+// =====================================================================
+async function renderVistaAdmin(cont) {
+  const [org, usuarios, permisos] = await Promise.all([
+    obtenerOrganizacionActiva(db),
+    listarUsuarios(db),
+    listarTodosPermisos(db),
+  ]);
+  const cabecera = org ? construirCabeceraInforme(org) : null;
+
+  cont.innerHTML = `
+    <div class="grid-2">
+      <div class="card">
+        <h3><span>Datos de la Empresa</span><span class="pill VERDE">Administración</span></h3>
+        <form id="form-org" novalidate>
+          <div class="form-grid">
+            <div class="field">
+              <label for="org-cif">CIF / DNI / NIE</label>
+              <input id="org-cif" value="${esc(org?.cif || 'B12345674')}" />
+              <span id="org-cif-hint" class="field-hint ok">✓ Identificación fiscal verificada</span>
+            </div>
+            <div class="field">
+              <label for="org-email">Correo corporativo</label>
+              <input id="org-email" value="${esc(org?.email || 'contacto@ticktocktrucks.es')}" />
+              <span id="org-email-hint" class="field-hint info">Debe incluir @ y extensión válida (.es, .com...)</span>
+            </div>
+            <div class="field full">
+              <label for="org-razon">Razón social</label>
+              <input id="org-razon" value="${esc(org?.razon_social || '')}" />
+            </div>
+            <div class="field">
+              <label for="org-ciudad">Ciudad</label>
+              <input id="org-ciudad" value="${esc(org?.ciudad || '')}" />
+            </div>
+            <div class="field">
+              <label for="org-tel">Teléfono</label>
+              <input id="org-tel" value="${esc(org?.telefono || '')}" />
+            </div>
+          </div>
+          <div id="org-feedback"></div>
+          <div class="btn-row">
+            <button type="submit" class="btn primary">Guardar Datos Fiscales</button>
+          </div>
+        </form>
+
+        ${
+          cabecera
+            ? `<div class="corp-preview">
+            <h4>${esc(cabecera.empresa.razon_social)}</h4>
+            <p><strong>CIF/NIF:</strong> ${esc(cabecera.empresa.cif)} · ${esc(cabecera.empresa.direccion_completa)}</p>
+            <p>${esc(cabecera.empresa.contacto)}</p>
+          </div>`
+            : ''
+        }
+      </div>
+
+      <div class="card">
+        <h3><span>Alta de Usuario</span><span class="pill INFO">Acceso verificado</span></h3>
+        <form id="form-user" novalidate>
+          <div class="form-grid">
+            <div class="field">
+              <label for="u-dni">DNI / NIE</label>
+              <input id="u-dni" placeholder="Ej. 12345678Z o X1234567L" />
+              <span id="u-dni-hint" class="field-hint info">Documento nacional de identidad válido.</span>
+            </div>
+            <div class="field">
+              <label for="u-email">Correo electrónico</label>
+              <input id="u-email" placeholder="nuevo@empresa.es" />
+              <span id="u-email-hint" class="field-hint info">Correo corporativo con dominio válido.</span>
+            </div>
+            <div class="field">
+              <label for="u-user">Usuario</label>
+              <input id="u-user" placeholder="operador_2" />
+            </div>
+            <div class="field">
+              <label for="u-nombre">Nombre completo</label>
+              <input id="u-nombre" placeholder="Elena Ruiz" />
+            </div>
+            <div class="field">
+              <label for="u-pass">Contraseña (mín. 8: Mayús, minús, núm, especial)</label>
+              <input id="u-pass" type="password" value="Clave3T2026!" />
+              <span id="u-pass-hint" class="field-hint info">Mín. 8 caracteres, mayúscula, minúscula, número y especial.</span>
+            </div>
+            <div class="field">
+              <label for="u-rol">Perfil de acceso</label>
+              <select id="u-rol">
+                <option value="ROL_CONDUCTOR">Conductor</option>
+                <option value="ROL_ADMIN">Administrador</option>
+              </select>
+            </div>
+          </div>
+          <div id="user-feedback"></div>
+          <div class="btn-row">
+            <button type="submit" class="btn primary">Crear Usuario</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <h3>Usuarios Registrados (${usuarios.length})</h3>
+        <div class="table-wrap">
+          <table class="tbl">
+            <thead><tr><th>Usuario</th><th>Email</th><th>Perfil</th><th>Estado</th><th>Acción</th></tr></thead>
+            <tbody>
+              ${usuarios
+                .map(
+                  (u) => `<tr>
+                <td><strong>${esc(u.username)}</strong></td>
+                <td>${esc(u.email)}</td>
+                <td>${u.rol === 'ROL_ADMIN' ? 'Administrador' : 'Conductor'}</td>
+                <td><span class="pill ${u.activo ? 'ACTIVO' : 'INACTIVO'}">${u.activo ? 'ACTIVO' : 'BAJA'}</span></td>
+                <td>${u.activo && u.id_usuario !== sesionActual.id_usuario ? `<button type="button" class="btn sm danger" data-baja-u="${u.id_usuario}">Desactivar</button>` : '—'}</td>
+              </tr>`
+                )
+                .join('')}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>Permisos por Perfil (${permisos.length} reglas)</h3>
+        <div class="table-wrap" style="max-height:220px;overflow-y:auto;">
+          <table class="tbl">
+            <thead><tr><th>Rol</th><th>Módulo</th><th>C</th><th>R</th><th>U</th><th>D</th></tr></thead>
+            <tbody>
+              ${permisos
+                .map(
+                  (p) => `<tr>
+                <td>${esc(p.rol)}</td>
+                <td><code>${esc(p.modulo)}</code></td>
+                <td>${p.puede_crear ? '✓' : '—'}</td>
+                <td>${p.puede_leer ? '✓' : '—'}</td>
+                <td>${p.puede_actualizar ? '✓' : '—'}</td>
+                <td>${p.puede_eliminar ? '✓' : '—'}</td>
+              </tr>`
+                )
+                .join('')}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  `;
+
+  // Validación live CIF/DNI/NIE
+  const orgCif = document.getElementById('org-cif');
+  const orgCifHint = document.getElementById('org-cif-hint');
+  orgCif.addEventListener('input', () => {
+    const r = validarDniNieCif(orgCif.value);
+    orgCif.className = r.valido ? 'is-valid' : 'is-invalid';
+    orgCifHint.className = r.valido ? 'field-hint ok' : 'field-hint err';
+    orgCifHint.textContent = r.valido ? `✓ ${r.tipo} válido: ${r.normalizado}` : `✕ ${r.error}`;
+  });
+  cont.querySelectorAll('[data-cif-demo]').forEach((b) => {
+    b.addEventListener('click', () => {
+      orgCif.value = b.dataset.cifDemo;
+      orgCif.dispatchEvent(new Event('input'));
+    });
+  });
+
+  const orgEmail = document.getElementById('org-email');
+  const orgEmailHint = document.getElementById('org-email-hint');
+  orgEmail.addEventListener('input', () => {
+    const r = validarEmailEstricto(orgEmail.value);
+    orgEmail.className = r.valido ? 'is-valid' : 'is-invalid';
+    orgEmailHint.className = r.valido ? 'field-hint ok' : 'field-hint err';
+    orgEmailHint.textContent = r.valido ? `✓ Email válido (.${r.tld})` : `✕ ${r.error}`;
+  });
+
+  const uDni = document.getElementById('u-dni');
+  const uDniHint = document.getElementById('u-dni-hint');
+  uDni.addEventListener('input', () => {
+    const r = validarDniNieCif(uDni.value, { tiposPermitidos: ['DNI', 'NIE'] });
+    uDni.className = r.valido ? 'is-valid' : 'is-invalid';
+    uDniHint.className = r.valido ? 'field-hint ok' : 'field-hint err';
+    uDniHint.textContent = r.valido ? `✓ ${r.tipo} válido (${r.normalizado})` : `✕ ${r.error}`;
+  });
+
+  const uEmail = document.getElementById('u-email');
+  const uEmailHint = document.getElementById('u-email-hint');
+  uEmail.addEventListener('input', () => {
+    const r = validarEmailEstricto(uEmail.value);
+    uEmail.className = r.valido ? 'is-valid' : 'is-invalid';
+    uEmailHint.className = r.valido ? 'field-hint ok' : 'field-hint err';
+    uEmailHint.textContent = r.valido ? `✓ Email válido (.${r.tld})` : `✕ ${r.error}`;
+  });
+
+  const uPass = document.getElementById('u-pass');
+  const uPassHint = document.getElementById('u-pass-hint');
+  if (uPass && uPassHint) {
+    uPass.addEventListener('input', () => {
+      const r = validarPasswordSegura(uPass.value);
+      uPass.className = r.valido ? 'is-valid' : 'is-invalid';
+      uPassHint.className = r.valido ? 'field-hint ok' : 'field-hint err';
+      uPassHint.textContent = r.valido
+        ? '✓ Contraseña segura (≥8 chars, Mayús, minús, número y especial)'
+        : `✕ ${r.error}`;
+    });
+  }
+
+  document.getElementById('form-org').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const fb = document.getElementById('org-feedback');
+    const payloadOrg = {
+      cif: orgCif.value,
+      razon_social: document.getElementById('org-razon').value,
+      ciudad: document.getElementById('org-ciudad').value,
+      telefono: document.getElementById('org-tel').value,
+      email: orgEmail.value,
+    };
+    try {
+      await actualizarOrganizacionAuditada(
+        db,
+        sesionActual,
+        org.id_organizacion,
+        payloadOrg,
+        { validacionEstricta: true }
+      );
+      fb.innerHTML = '<div class="alert ok">Organización actualizada y auditada con CIF AEAT verificado.</div>';
+      await renderVistaAdmin(cont);
+    } catch (err) {
+      const esEmailErr = /correo|email|@|extensi/i.test(err.message);
+      await registrarIncidenciaAuditoria(
+        db,
+        {
+          tipo_incidencia: esEmailErr ? 'EMAIL_ERRONEO' : 'CIF_ERRONEO',
+          entidad: 'organizacion',
+          accion: 'UPDATE',
+          id_registro: org.id_organizacion,
+          resultado: 'ERROR',
+          motivo: err.message,
+          ip_publica: ipPublicaCliente,
+          datos_introducidos: payloadOrg,
+        },
+        sesionActual
+      );
+      fb.innerHTML = `<div class="alert err"><strong>Operación rechazada:</strong> ${esc(err.message)}</div>`;
+    }
+  });
+
+  document.getElementById('form-user').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const fb = document.getElementById('user-feedback');
+    const payloadUser = {
+      username: document.getElementById('u-user').value,
+      nombre: document.getElementById('u-nombre').value,
+      email: uEmail.value,
+      rol: document.getElementById('u-rol').value,
+      dni: uDni.value,
+    };
+    try {
+      const creado = await crearUsuario(
+        db,
+        {
+          ...payloadUser,
+          password: document.getElementById('u-pass').value,
+        },
+        { validacionEstricta: true }
+      );
+      await registrarIncidenciaAuditoria(
+        db,
+        {
+          tipo_incidencia: 'ALTA_USUARIO',
+          entidad: 'usuario',
+          accion: 'INSERT',
+          id_registro: creado.id_usuario,
+          resultado: 'EXITO',
+          motivo: `Usuario ${creado.username} registrado con DNI y email verificados`,
+          ip_publica: ipPublicaCliente,
+          datos_introducidos: payloadUser,
+        },
+        sesionActual
+      );
+      fb.innerHTML = `<div class="alert ok">Usuario <strong>${esc(creado.username)}</strong> creado con DNI y email verificados.</div>`;
+      await renderVistaAdmin(cont);
+    } catch (err) {
+      const esDniErr = /dni|nie|letra de control|documento/i.test(err.message);
+      const esEmailErr = /correo|email|@|extensi/i.test(err.message);
+      const esPassErr = /contraseña|insegura|carácter especial|mayúscula/i.test(err.message);
+      await registrarIncidenciaAuditoria(
+        db,
+        {
+          tipo_incidencia: esDniErr ? 'DNI_NIE_ERRONEO' : esEmailErr ? 'EMAIL_ERRONEO' : esPassErr ? 'PASSWORD_ERRONEA' : 'ALTA_USUARIO',
+          entidad: 'usuario',
+          accion: 'INSERT',
+          resultado: 'ERROR',
+          motivo: err.message,
+          ip_publica: ipPublicaCliente,
+          datos_introducidos: payloadUser,
+        },
+        sesionActual
+      );
+      fb.innerHTML = `<div class="alert err"><strong>Operación rechazada:</strong> ${esc(err.message)}</div>`;
+    }
+  });
+
+  cont.querySelectorAll('[data-baja-u]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      await bajaLogicaUsuario(db, Number(b.dataset.bajaU));
+      await renderVistaAdmin(cont);
+    });
+  });
+}
+
+// Arranque
+document.addEventListener('DOMContentLoaded', () => {
+  // Monitorización global de campos de fecha: ajusta automáticamente días fuera de rango (28/29/30/31)
+  document.addEventListener(
+    'change',
+    (ev) => {
+      const el = ev.target;
+      if (el && el.tagName === 'INPUT' && el.type === 'date' && el.value) {
+        const res = ajustarFechaValida(el.value);
+        if (res.valido && res.ajustada) {
+          el.value = res.normalizado;
+        }
+      }
+    },
+    true
+  );
+
+  setupLoginHandlers();
+  bootstrapSistema();
+});
