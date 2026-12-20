@@ -392,6 +392,20 @@ export function extraerPrevisionHorariaParaEta(forecastPayload, eta = new Date()
   const nubosidad = leerNumeroSerie(hourly.cloud_cover, idx, null);
   const nieveCm = leerNumeroSerie(hourly.snowfall, idx, null);
   const visibilidadM = leerNumeroSerie(hourly.visibility, idx, null);
+  const esDeDiaNum = leerNumeroSerie(hourly.is_day, idx, null);
+  const esDeDia = esDeDiaNum != null ? (Math.round(esDeDiaNum) === 1 ? 1 : 0) : null;
+
+  let amanecer = null;
+  let atardecer = null;
+  const daily = raw.daily;
+  if (daily && Array.isArray(daily.time) && horaSeleccionada) {
+    const fechaDia = String(horaSeleccionada).slice(0, 10);
+    const dIdx = daily.time.findIndex((t) => String(t).slice(0, 10) === fechaDia);
+    if (dIdx >= 0) {
+      amanecer = Array.isArray(daily.sunrise) ? daily.sunrise[dIdx] ?? null : null;
+      atardecer = Array.isArray(daily.sunset) ? daily.sunset[dIdx] ?? null : null;
+    }
+  }
 
   // Detección robusta de niebla (WMO 45/48, visibilidad < 1000m o saturación térmica con calma)
   const hayNieblaPorWmo = CODIGOS_WMO_NIEBLA.has(codigoWmo);
@@ -444,7 +458,12 @@ export function extraerPrevisionHorariaParaEta(forecastPayload, eta = new Date()
     niebla,
     codigo_wmo: codigoWmo,
     humedad_relativa: humedad != null ? Math.round(humedad) : null,
+    punto_rocio: puntoRocio != null ? Number(puntoRocio.toFixed(1)) : null,
     nubosidad: nubosidad != null ? Math.round(nubosidad) : null,
+    visibilidad_m: visibilidadM != null ? Math.round(visibilidadM) : null,
+    es_de_dia: esDeDia,
+    amanecer,
+    atardecer,
     descripcion_tiempo: describirCodigoWmo(codigoWmo),
     calidad_aire: calidadAire,
     consultado_en: new Date().toISOString(),
@@ -491,7 +510,7 @@ export class ClienteClimaCloudflare {
     this.isCustom = isCustom;
     this.timeoutMs = timeoutMs;
     this.cacheTtlMs = cacheTtlMs;
-    this._fetch = fetchFn;
+    this._fetch = (...args) => fetchFn(...args);
     this._flags = flags;
 
     /** @type {Map<string, { expiraEn: number, datos: object, fuente: string }>} */
