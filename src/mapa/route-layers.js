@@ -402,7 +402,7 @@ export class RouteLayerRenderer {
    * @param {Array<object>} elementos - Cada elemento debe incluir `lat` y `lon`/`lng`
    * @returns {{ tipoCapa: string, totalMarcadores: number, visible: boolean }}
    */
-  actualizarMarcadores(tipoCapa, elementos) {
+  actualizarMarcadores(tipoCapa, elementos, opciones = {}) {
     const grupo = this._gruposMarcadores[tipoCapa];
     if (!grupo) {
       throw new RangeError(
@@ -450,7 +450,7 @@ export class RouteLayerRenderer {
             fillOpacity: 0.9,
           });
 
-      if (typeof marcador.bindPopup === 'function') {
+      if (!opciones.sinPopup && !elem.sinPopup && typeof marcador.bindPopup === 'function') {
         marcador.bindPopup(construirPopupHtml(tipoCapa, elem));
       }
 
