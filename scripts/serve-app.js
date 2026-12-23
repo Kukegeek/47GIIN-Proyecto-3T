@@ -148,6 +148,37 @@ const server = createServer(async (req, res) => {
       return;
     }
 
+    // Proxy transparente para el Cloudflare Fuel Worker de Zentinell Energy (TTTRUCKS-89)
+    if (pathname === '/api/combustible/catalogo') {
+      const targets = [
+        'https://zentinell-spain-fuel-worker.jnavarro-83.workers.dev/europe/es/gastations/fuel.json.gz',
+        'https://zentinell-spain-fuel-worker.jnavarro-83.workers.dev/api/gastations/europe/es/fuel',
+        'https://sedeaplicaciones.minetur.gob.es/ServiciosRESTCarburantes/PreciosCarburantes/EstacionesTerrestres/',
+      ];
+      let lastErr = 'Fuel worker unreachable';
+      for (const upstream of targets) {
+        try {
+          const upRes = await fetch(upstream, { headers: { Accept: 'application/json' } });
+          if (upRes.ok) {
+            const body = await upRes.text();
+            res.writeHead(200, {
+              'Content-Type': 'application/json; charset=utf-8',
+              'Cache-Control': 'public, max-age=1800',
+              'Access-Control-Allow-Origin': '*',
+            });
+            res.end(body);
+            return;
+          }
+          lastErr = `HTTP ${upRes.status} desde ${upstream}`;
+        } catch (err) {
+          lastErr = err.message;
+        }
+      }
+      res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: 'Upstream fuel worker unreachable', detail: lastErr }));
+      return;
+    }
+
     // Proxy transparente para el Cloudflare Weather Worker en producción (TTTRUCKS-73)
     if (pathname === '/api/weather/bundle' || pathname === '/api/weather') {
       const upstream = `https://zentinell-weather-worker.jnavarro-83.workers.dev${pathname}${reqUrl.search}`;
