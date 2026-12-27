@@ -23,5 +23,8 @@ jobs:
       - name: Instalar dependencias
         run: npm ci
 
-      - name: Ejecutar batería de pruebas unitarias
+      - name: Ejecutar batería de pruebas unitarias y regresión CP-01 a CP-08
         run: npm test
+
+      - name: Verificar cobertura mínima de código (> 25%)
+        run: npm run test:coverage
