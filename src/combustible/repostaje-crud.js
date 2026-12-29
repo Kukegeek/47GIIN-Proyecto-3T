@@ -63,6 +63,17 @@ async function ejecutarDB(db, sql) {
   throw new Error('Cliente de base de datos no compatible.');
 }
 
+async function asegurarColumnaFotoTicket(db) {
+  try {
+    const cols = await consultarDB(db, 'PRAGMA table_info(repostaje);');
+    if (Array.isArray(cols) && !cols.some((c) => c.name === 'foto_ticket')) {
+      await ejecutarDB(db, 'ALTER TABLE repostaje ADD COLUMN foto_ticket TEXT;');
+    }
+  } catch {
+    // Si la tabla aún no existe o el motor no soporta ALTER en este punto, continuar sin romper
+  }
+}
+
 async function exigirPermisoRepostaje(db, sesion, accion) {
   if (!sesion || !sesion.rol) {
     throw new UnauthorizedError('401 Unauthorized: Se requiere sesión activa para operar sobre repostaje.');
@@ -99,6 +110,7 @@ export function calcularImporteRepostaje(litros, precioLitro) {
  */
 export async function crearRepostaje(db, datos = {}, opciones = {}) {
   verificarFlagRepostajeCrud(opciones.flags);
+  await asegurarColumnaFotoTicket(db);
 
   const idVehiculo = Number(datos.id_vehiculo);
   const idUsuario = Number(datos.id_usuario);
@@ -133,12 +145,15 @@ export async function crearRepostaje(db, datos = {}, opciones = {}) {
   const numTicket = datos.num_ticket != null && String(datos.num_ticket).trim() !== ''
     ? String(datos.num_ticket).trim()
     : null;
+  const fotoTicket = datos.foto_ticket != null && String(datos.foto_ticket).trim() !== ''
+    ? String(datos.foto_ticket).trim()
+    : null;
 
   await ejecutarDB(
     db,
     `INSERT INTO repostaje (
       id_ruta, id_vehiculo, id_usuario, id_estacion,
-      fecha_hora, litros, precio_litro, importe_total, odometro_km, num_ticket, activo
+      fecha_hora, litros, precio_litro, importe_total, odometro_km, num_ticket, foto_ticket, activo
     ) VALUES (
       ${intONull(datos.id_ruta)},
       ${idVehiculo},
@@ -150,6 +165,7 @@ export async function crearRepostaje(db, datos = {}, opciones = {}) {
       ${importeCalculado},
       ${Number(odometroKm.toFixed(1))},
       ${esc(numTicket)},
+      ${esc(fotoTicket)},
       1
     );`
   );
@@ -171,6 +187,7 @@ export async function crearRepostaje(db, datos = {}, opciones = {}) {
  */
 export async function obtenerRepostajePorId(db, idRepostaje, opciones = {}) {
   verificarFlagRepostajeCrud(opciones.flags);
+  await asegurarColumnaFotoTicket(db);
   const id = Number(idRepostaje);
   if (!Number.isInteger(id) || id <= 0) return null;
   const filas = await consultarDB(
@@ -198,6 +215,7 @@ export async function obtenerRepostajePorId(db, idRepostaje, opciones = {}) {
  */
 export async function listarRepostajes(db, filtros = {}, opciones = {}) {
   verificarFlagRepostajeCrud(opciones.flags);
+  await asegurarColumnaFotoTicket(db);
 
   const where = [];
   const params = [];
@@ -295,6 +313,9 @@ export async function actualizarRepostaje(db, idRepostaje, cambios = {}, opcione
   }
   if (cambios.fecha_hora !== undefined) {
     sets.push(`fecha_hora = ${esc(String(cambios.fecha_hora).trim())}`);
+  }
+  if (cambios.foto_ticket !== undefined) {
+    sets.push(`foto_ticket = ${esc(cambios.foto_ticket == null ? null : String(cambios.foto_ticket).trim())}`);
   }
 
   if (sets.length === 0) return actual;
