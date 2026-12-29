@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Tick Tock Trucks (3T) — Plataforma de Gestión de Transporte</title>
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
-  <link rel="stylesheet" href="/src/styles.css?v=3" />
+  <link rel="stylesheet" href="/src/styles.css?v=4" />
 </head>
 <body>
   <!-- PANTALLA DE ACCESO -->
@@ -75,6 +75,13 @@
       <nav class="top-nav-links" id="nav-list"></nav>
 
       <div class="top-user-area">
+        <button type="button" class="btn sm cabina-trigger-btn" id="btn-modo-cabina" title="Vista simplificada de alto contraste para conducción">🚛 Modo Cabina</button>
+        <div class="alerts-wrap">
+          <button type="button" class="alerts-bell-btn" id="btn-centro-alertas" title="Centro de Alertas Unificado">
+            🔔<span id="alertas-badge-count" class="alert-badge hidden">0</span>
+          </button>
+          <div id="centro-alertas-panel" class="alerts-popover hidden"></div>
+        </div>
         <span class="ip-pill" id="ip-status-pill" title="IP pública de la sesión actual">IP: ...</span>
         <span class="db-pill" id="db-status-pill">Activo</span>
         <div class="top-user-chip">
@@ -87,6 +94,7 @@
     </header>
 
     <main class="view-container-full" id="view-container"></main>
+    <div id="app-modal-overlay" class="modal-overlay hidden" aria-hidden="true"></div>
   </div>
 
   <!-- Evitar parpadeo de pantalla de login al pulsar F5 cuando existe sesión guardada -->
@@ -109,6 +117,6 @@
 
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
   <script src="https://unpkg.com/protomaps-leaflet@5.0.0/dist/protomaps-leaflet.js"></script>
-  <script type="module" src="/src/app.js?v=7"></script>
+  <script type="module" src="/src/app.js?v=8"></script>
 </body>
 </html>

@@ -16,7 +16,7 @@ import {
   filtrarLogsAuditoriaPorRol,
   formatearDatosIntroducidos,
 } from './audit/filtros-auditoria.js';
-import { inicializarMatrizPermisos, listarTodosPermisos } from './auth/permisos.js';
+import { inicializarMatrizPermisos, listarTodosPermisos, actualizarPermiso } from './auth/permisos.js';
 import { crearUsuario, listarUsuarios, bajaLogicaUsuario, obtenerUsuarioPorId, obtenerUsuarioPorEmail } from './auth/usuarios.js';
 import { autenticarConEmail, cerrarSesion, gestorSesion } from './auth/autenticacion.js';
 import {
@@ -39,6 +39,21 @@ import {
   listarEnviosRuta,
   listarConductoresConEnvios,
 } from './rutas/envio-ruta-crud.js';
+import { ClienteCatalogoMiteco, FUEL_ENDPOINTS } from './combustible/miteco-catalogo.js';
+import {
+  listarEstacionesServicio,
+  upsertEstacionServicio,
+  ejecutarProcesoGasolineraOptima,
+} from './combustible/estacion-serv-crud.js';
+import {
+  calcularImporteRepostaje,
+  crearRepostaje,
+  crearRepostajeAuditado,
+  listarRepostajes,
+  anularRepostajeAuditado,
+} from './combustible/repostaje-crud.js';
+import { generarAuditoriaHistoricaConsumos } from './combustible/auditoria-consumos.js';
+import { auditarDiscrepanciasFlota } from './combustible/detector-discrepancias.js';
 import { listarHitosPorRuta } from './rutas/hito-ruta-crud.js';
 import { RouteLayerRenderer } from './mapa/route-layers.js';
 import { BuscadorCPWeb } from './ui/buscador-cp-web.js';
@@ -77,6 +92,28 @@ let sesionActual = null;
 let ipPublicaCliente = '127.0.0.1';
 let vistaActiva = 'resumen';
 let climaCliente = null;
+let clienteCombustible = null;
+let ultimoResultadoCombustibleRuta = null;
+let formRepostajePrefill = null;
+let subTabCombustible = 'tickets'; // 'tickets' | 'vehiculos' | 'conductores' | 'rutas'
+let filtroVehiculoCombustible = 'TODOS';
+let parametrosCombustibleRuta = { litros: 300, radioKm: 20, cadaHoras: 2, modoIntervalo: false, criterio: 'ahorro_real' };
+let subTabRutas = 'planificador'; // 'planificador' | 'gasolineras' | 'hitos'
+let capasVisiblesMapa = { clima: true, gasolineras: true, tacografo: true };
+let filtrosServiciosFuel = {
+  abiertasAhora: false,
+  abiertaAlPasar: false,
+  solo24h: false,
+  toilets: false,
+  cafe: false,
+  shop: false,
+  carWash: false,
+  air: false,
+};
+let escandalloRuta = { tarifaPorte: '', peajes: 0 };
+let fotoTicketBorradorDataUrl = null;
+let intervaloCabinaId = null;
+let vistaAntesDeCabina = 'rutas';
 let previewPlan = null;
 let ultimoResultadoClima = null;
 let ultimoPlanTacografo = null;
@@ -85,6 +122,8 @@ let mapaLeafletInstancia = null;
 let capaBaseLeaflet = null;
 let renderizadorCapasRuta = null;
 let grupoCapasExtraMapa = null;
+let grupoClimaMapa = null;
+let grupoTacografoMapa = null;
 let marcadoresPorClaveMapa = new Map();
 let hitosTimelineActual = [];
 let temaMapa = 'light'; // 'light' | 'dark'
@@ -186,6 +225,13 @@ async function bootstrapSistema() {
     await db.ejecutar(ddlSql);
     await activarInmutabilidad(db);
     await inicializarMatrizPermisos(db);
+    // En la SPA operativa, el conductor puede planificar, guardar y enviar sus rutas (sin eliminar)
+    await actualizarPermiso(db, 'ROL_CONDUCTOR', 'rutas', {
+      puede_crear: 1,
+      puede_leer: 1,
+      puede_actualizar: 1,
+      puede_eliminar: 0,
+    });
 
     // Seed inicial realista si la BD está vacía
     const users = await listarUsuarios(db);
@@ -438,6 +484,105 @@ async function bootstrapSistema() {
       baseUrl: window.location.origin,
       fetchFn: (...args) => window.fetch(...args),
     });
+    clienteCombustible = new ClienteCatalogoMiteco({
+      endpoints: [
+        `${window.location.origin}/api/combustible/catalogo`,
+        FUEL_ENDPOINTS.ZENTINELL_CATALOG_GZ,
+        FUEL_ENDPOINTS.ZENTINELL_CATALOG_LEGACY,
+      ],
+      timeoutMs: 25000,
+      cacheTtlMs: 30 * 60 * 1000,
+      fetchFn: (...args) => window.fetch(...args),
+    });
+
+    // Seed idempotente Sprint 4: estaciones MITECO de referencia y tickets de repostaje reales para auditoría y discrepancias
+    const ticketsExistentes = await listarRepostajes(db, { soloActivos: false });
+    if (ticketsExistentes.length === 0) {
+      const vehSeedComb = await listarVehiculos(db, { soloActivos: true });
+      const usersSeedComb = await listarUsuarios(db);
+      const rutasSeedComb = await listarRutas(db);
+      const condComb = usersSeedComb.find((u) => u.rol === 'ROL_CONDUCTOR') || usersSeedComb[0];
+      const adminComb = usersSeedComb.find((u) => u.rol === 'ROL_ADMIN') || usersSeedComb[0];
+      if (vehSeedComb.length >= 2 && condComb) {
+        const vA = vehSeedComb[0];
+        const vB = vehSeedComb[1];
+        const rA = rutasSeedComb[0] || null;
+        const e1 = await upsertEstacionServicio(db, {
+          codigo_miteco: '4375',
+          rotulo: 'Plenoil A-1 Aranda',
+          direccion: 'Polígono Prado Marina, Autovía A-1 km 160',
+          localidad: 'Aranda de Duero',
+          provincia: 'BURGOS',
+          lat: 41.6704,
+          lon: -3.6892,
+          precio_gasoleo_a: 1.429,
+          precio_adblue: 0.85,
+          desvio_km: 1.4,
+          coste_neto: 429.96,
+          vigencia_precios: new Date().toISOString(),
+        });
+        const e2 = await upsertEstacionServicio(db, {
+          codigo_miteco: '5122',
+          rotulo: 'Repsol Área Somosierra',
+          direccion: 'Autovía A-1 km 91',
+          localidad: 'Somosierra',
+          provincia: 'MADRID',
+          lat: 41.1325,
+          lon: -3.5818,
+          precio_gasoleo_a: 1.549,
+          precio_adblue: 0.96,
+          desvio_km: 0.8,
+          coste_neto: 465.45,
+          vigencia_precios: new Date().toISOString(),
+        });
+        const baseA = Math.max(100000, Number(vA.km_actuales || 100000));
+        const baseB = Math.max(85000, Number(vB.km_actuales || 85000));
+        // Vehículo A: consumo nominal (~30.8 L/100 km -> NORMAL)
+        await crearRepostaje(db, {
+          id_ruta: rA?.id_ruta ?? null,
+          id_vehiculo: vA.id_vehiculo,
+          id_usuario: condComb.id_usuario,
+          id_estacion: e1.id_estacion,
+          litros: 300,
+          precio_litro: 1.429,
+          odometro_km: baseA,
+          num_ticket: 'TK-2026-4101',
+          fecha_hora: new Date(Date.now() - 48 * 3600000).toISOString(),
+        }, { sincronizarOdometro: false });
+        await crearRepostaje(db, {
+          id_ruta: rA?.id_ruta ?? null,
+          id_vehiculo: vA.id_vehiculo,
+          id_usuario: condComb.id_usuario,
+          id_estacion: e1.id_estacion,
+          litros: 241,
+          precio_litro: 1.429,
+          odometro_km: baseA + 782,
+          num_ticket: 'TK-2026-4102',
+          fecha_hora: new Date(Date.now() - 20 * 3600000).toISOString(),
+        });
+        // Vehículo B: sobreconsumo crítico (~38.6 L/100 km -> ALERTA_CRITICA frente a ficha)
+        await crearRepostaje(db, {
+          id_vehiculo: vB.id_vehiculo,
+          id_usuario: adminComb.id_usuario,
+          id_estacion: e2.id_estacion,
+          litros: 290,
+          precio_litro: 1.549,
+          odometro_km: baseB,
+          num_ticket: 'TK-2026-4103',
+          fecha_hora: new Date(Date.now() - 36 * 3600000).toISOString(),
+        }, { sincronizarOdometro: false });
+        await crearRepostaje(db, {
+          id_vehiculo: vB.id_vehiculo,
+          id_usuario: adminComb.id_usuario,
+          id_estacion: e2.id_estacion,
+          litros: 348,
+          precio_litro: 1.549,
+          odometro_km: baseB + 900,
+          num_ticket: 'TK-2026-4104',
+          fecha_hora: new Date(Date.now() - 8 * 3600000).toISOString(),
+        });
+      }
+    }
 
     bootEl.className = 'alert ok';
     bootEl.innerHTML = '<strong>Plataforma lista:</strong> todos los servicios operativos.';
@@ -549,6 +694,40 @@ function setupLoginHandlers() {
     }
   });
 
+  const btnModoCabina = document.getElementById('btn-modo-cabina');
+  if (btnModoCabina) {
+    btnModoCabina.addEventListener('click', async () => {
+      if (vistaActiva === 'cabina') {
+        vistaActiva = vistaAntesDeCabina || 'rutas';
+      } else {
+        vistaAntesDeCabina = vistaActiva;
+        vistaActiva = 'cabina';
+      }
+      renderSidebar();
+      await renderVistaActual();
+    });
+  }
+
+  const btnAlertas = document.getElementById('btn-centro-alertas');
+  const panelAlertas = document.getElementById('centro-alertas-panel');
+  if (btnAlertas && panelAlertas) {
+    btnAlertas.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const abierto = !panelAlertas.classList.contains('hidden');
+      if (abierto) {
+        panelAlertas.classList.add('hidden');
+      } else {
+        await actualizarCentroAlertas();
+        panelAlertas.classList.remove('hidden');
+      }
+    });
+    document.addEventListener('click', (e) => {
+      if (!panelAlertas.classList.contains('hidden') && !panelAlertas.contains(e.target) && e.target !== btnAlertas) {
+        panelAlertas.classList.add('hidden');
+      }
+    });
+  }
+
   const btnLogout = document.getElementById('btn-logout');
   btnLogout.addEventListener('click', async () => {
     btnLogout.disabled = true;
@@ -596,14 +775,15 @@ function setupLoginHandlers() {
 // 3. NAVEGACIÓN PRINCIPAL
 // =====================================================================
 const VISTAS = [
-  { id: 'rutas', titulo: 'Rutas, Mapa y Clima', soloAdmin: false },
-  { id: 'viajes', titulo: 'Registro de Viajes', soloAdmin: false },
-  { id: 'tacografo', titulo: 'Tacógrafo Digital', soloAdmin: false },
+  { id: 'rutas', titulo: 'Rutas y Mapa', soloAdmin: false },
+  { id: 'combustible', titulo: 'Combustible', soloAdmin: false },
+  { id: 'viajes', titulo: 'Viajes', soloAdmin: false },
+  { id: 'tacografo', titulo: 'Tacógrafo', soloAdmin: false },
   { id: 'flota', titulo: 'Flota', soloAdmin: false },
-  { id: 'documentos', titulo: 'Documentación', soloAdmin: false },
+  { id: 'documentos', titulo: 'Docs', soloAdmin: false },
   { id: 'taller', titulo: 'Taller', soloAdmin: false },
   { id: 'resumen', titulo: 'Auditoría', soloAdmin: false },
-  { id: 'admin', titulo: 'Empresa y Usuarios', soloAdmin: true },
+  { id: 'admin', titulo: 'Empresa', soloAdmin: true },
 ];
 
 async function mostrarAppAutenticada(vistaInicial = null) {
@@ -625,6 +805,7 @@ async function mostrarAppAutenticada(vistaInicial = null) {
   vistaActiva = permitida ? permitida.id : fallbackVista;
   renderSidebar();
   await renderVistaActual();
+  actualizarCentroAlertas();
 }
 
 function renderSidebar() {
@@ -638,6 +819,12 @@ function renderSidebar() {
     )
     .join('');
 
+  const btnCab = document.getElementById('btn-modo-cabina');
+  if (btnCab) {
+    btnCab.classList.toggle('active', vistaActiva === 'cabina');
+    btnCab.textContent = vistaActiva === 'cabina' ? '↩️ Salir Cabina' : '🚛 Modo Cabina';
+  }
+
   nav.querySelectorAll('.nav-item').forEach((btn) => {
     btn.addEventListener('click', async () => {
       vistaActiva = btn.dataset.view;
@@ -649,15 +836,21 @@ function renderSidebar() {
 }
 
 async function renderVistaActual() {
+  if (intervaloCabinaId) {
+    clearInterval(intervaloCabinaId);
+    intervaloCabinaId = null;
+  }
   const meta = VISTAS.find((v) => v.id === vistaActiva) || VISTAS[0];
   const topTitle = document.getElementById('topbar-title');
-  if (topTitle) topTitle.textContent = meta.titulo;
+  if (topTitle) topTitle.textContent = vistaActiva === 'cabina' ? 'Modo Cabina' : meta.titulo;
   const cont = document.getElementById('view-container');
   cont.innerHTML = '<div class="alert">Cargando vista...</div>';
 
   try {
-    if (vistaActiva === 'resumen') await renderVistaResumen(cont);
+    if (vistaActiva === 'cabina') await renderVistaCabina(cont);
+    else if (vistaActiva === 'resumen') await renderVistaResumen(cont);
     else if (vistaActiva === 'rutas') await renderVistaRutasClima(cont);
+    else if (vistaActiva === 'combustible') await renderVistaCombustible(cont);
     else if (vistaActiva === 'viajes') await renderVistaViajes(cont);
     else if (vistaActiva === 'tacografo') await renderVistaTacografo(cont);
     else if (vistaActiva === 'flota') await renderVistaFlota(cont);
@@ -872,7 +1065,7 @@ function aplicarCapaBaseMapa(mapa, tema) {
   const L = window.L;
   if (!L || !mapa) return;
 
-  const atribucionZentinel = 'Mapas, clima y EE. SS. ofrecidos por <strong>Zentinel Energy</strong>';
+  const atribucionZentinel = 'Mapas, clima y EE. SS. ofrecidos por <strong>ZentinelGas</strong>';
   if (mapa.attributionControl && typeof mapa.attributionControl.setPrefix === 'function') {
     mapa.attributionControl.setPrefix(false);
   }
@@ -1303,6 +1496,7 @@ function construirHitosDeRuta({
   hitos = [],
   paradasTacografo = [],
   clima2h = [],
+  osrm = null,
   fechaSalidaIso = null,
   duracionConduccionSeg = 0,
   distanciaKm = 0,
@@ -1347,13 +1541,43 @@ function construirHitosDeRuta({
     });
   }
 
-  // 2. Paradas intermedias definidas por el usuario
+  // 2. Paradas intermedias definidas por el usuario (usando distancia y duración REALES de los legs OSRM o Haversine acumulado)
   if (hitos.length > 2) {
+    const legs = Array.isArray(osrm?.legs) && osrm.legs.length >= hitos.length - 1 ? osrm.legs : null;
+    const totalLegsDur = legs ? legs.reduce((s, l) => s + Number(l?.duration || 0), 0) : 0;
+    const totalLegsDistM = legs ? legs.reduce((s, l) => s + Number(l?.distance || 0), 0) : 0;
+
+    // Fallback Haversine acumulado si todavía no hay legs OSRM
+    const acumHav = [0];
+    for (let k = 1; k < hitos.length; k++) {
+      acumHav.push(acumHav[k - 1] + calcularDistanciaHaversine(hitos[k - 1], hitos[k]));
+    }
+    const totalHav = acumHav[acumHav.length - 1] || 0;
+
+    let acumDistM = 0;
+    let acumDurS = 0;
     for (let i = 1; i < hitos.length - 1; i++) {
       const h = hitos[i];
-      const frac = i / (hitos.length - 1);
-      const kmAprox = Math.round(distTotal * frac);
-      const horaParada = calcularInstanteConTacografo(plan, Math.round(durSeg * frac), salidaMs);
+      let kmAprox;
+      let segConduccionParada;
+      if (legs) {
+        acumDistM += Number(legs[i - 1]?.distance || 0);
+        acumDurS += Number(legs[i - 1]?.duration || 0);
+        kmAprox =
+          totalLegsDistM > 0 && distTotal > 0
+            ? Math.round((acumDistM / totalLegsDistM) * distTotal)
+            : Math.round(acumDistM / 1000);
+        segConduccionParada =
+          totalLegsDur > 0 && durSeg > 0
+            ? Math.round((acumDurS / totalLegsDur) * durSeg)
+            : Math.round(acumDurS);
+      } else {
+        const frac = totalHav > 0 ? acumHav[i] / totalHav : i / (hitos.length - 1);
+        kmAprox = Math.round(distTotal * frac);
+        segConduccionParada = Math.round(durSeg * frac);
+      }
+
+      const horaParada = calcularInstanteConTacografo(plan, segConduccionParada, salidaMs);
       eventos.push({
         tipo: 'parada',
         icono: '📍',
@@ -1715,6 +1939,9 @@ async function montarYActualizarMapaReal({
     capaBaseLeaflet = null;
     renderizadorCapasRuta = null;
     grupoCapasExtraMapa = null;
+    grupoClimaMapa = null;
+    grupoTacografoMapa = null;
+    grupoEstacionesCombustibleMapa = null;
   }
 
   mapaLeafletInstancia = L.map(contMapa, {
@@ -1730,6 +1957,10 @@ async function montarYActualizarMapaReal({
     leaflet: L,
   });
   grupoCapasExtraMapa = L.layerGroup().addTo(mapaLeafletInstancia);
+  grupoClimaMapa = L.layerGroup();
+  if (capasVisiblesMapa.clima) grupoClimaMapa.addTo(mapaLeafletInstancia);
+  grupoTacografoMapa = L.layerGroup();
+  if (capasVisiblesMapa.tacografo) grupoTacografoMapa.addTo(mapaLeafletInstancia);
   marcadoresPorClaveMapa = new Map();
 
   let infoOsrm = osrm;
@@ -1762,7 +1993,7 @@ async function montarYActualizarMapaReal({
   }));
   renderizadorCapasRuta.actualizarMarcadores('hitos', marcadoresHitos, { sinPopup: true });
 
-  // Marcadores de clima cada 2 horas de conducción directamente sobre el corredor vial
+  // Marcadores de clima cada 2 horas de conducción en su coordenada EXACTA (desplazamiento en píxeles, sin deriva al hacer zoom)
   (clima2h || []).forEach((c, idx) => {
     const clave = `clima-${c.indice ?? idx}`;
     const icono = c.icono || obtenerIconoClima(c);
@@ -1770,26 +2001,26 @@ async function montarYActualizarMapaReal({
       className: 'tt-custom-icon',
       html: `<div class="weather-2h-pin ${esc(c.nivel_alerta)}">${esc(icono)} ${c.horas}h · ${Number(c.temperatura).toFixed(0)}°C</div>`,
       iconSize: [96, 22],
-      iconAnchor: [48, 11],
+      iconAnchor: [-10, 11],
     });
-    const m = L.marker([c.lat, c.lon + 0.14], { icon });
+    const m = L.marker([c.lat, c.lon], { icon, zIndexOffset: 200 });
     m.on('click', () => activarHitoDesdeMapa(clave));
-    grupoCapasExtraMapa.addLayer(m);
+    grupoClimaMapa.addLayer(m);
     marcadoresPorClaveMapa.set(clave, m);
   });
 
-  // Marcadores de paradas obligatorias de tacógrafo (máx. 4,5 h de conducción) sobre la carretera
+  // Marcadores de paradas obligatorias de tacógrafo en su coordenada EXACTA (anclaje superior en píxeles)
   (paradasTacografo || []).forEach((p, idx) => {
     const clave = `taco-${idx}`;
     const icon = L.divIcon({
       className: 'tt-custom-icon',
       html: `<div class="tacho-stop-badge">${esc(p.etiquetaCorta)} · ${esc(p.conduccionPrevia)}</div>`,
       iconSize: [110, 24],
-      iconAnchor: [55, 12],
+      iconAnchor: [55, 28],
     });
-    const m = L.marker([p.lat, p.lon - 0.14], { icon });
+    const m = L.marker([p.lat, p.lon], { icon, zIndexOffset: 250 });
     m.on('click', () => activarHitoDesdeMapa(clave));
-    grupoCapasExtraMapa.addLayer(m);
+    grupoTacografoMapa.addLayer(m);
     marcadoresPorClaveMapa.set(clave, m);
   });
 
@@ -1889,6 +2120,7 @@ async function renderVistaRutasClima(cont) {
     hitos: hitosMapa,
     paradasTacografo: paradasTaco,
     clima2h,
+    osrm,
     fechaSalidaIso: analisis?.fechaSalida || hitosMapa[0]?.eta_estimada || new Date().toISOString(),
     duracionConduccionSeg: durActivaSeg,
     distanciaKm: distActivaKm,
@@ -1904,130 +2136,200 @@ async function renderVistaRutasClima(cont) {
 
   cont.innerHTML = `
     <div class="routes-workspace">
-      <!-- PANEL IZQUIERDO: PLANIFICADOR, TORTUOSITY, PARADAS 4,5H, CLIMA CADA 2H Y RUTAS GUARDADAS -->
+      <!-- PANEL IZQUIERDO CON 3 SUB-PESTAÑAS LIMPIAS: PLANIFICADOR | GASOLINERAS | HITOS Y CLIMA -->
       <div class="routes-left-panel">
-        <div class="card">
-          <h3><span>Planificador de Rutas</span><span class="pill INFO">Auditado</span></h3>
-          <div class="form-grid">
-            <div class="field">
-              <label for="ruta-origen">Origen (CP o población)</label>
-              <input id="ruta-origen" list="cp-datalist" value="${esc(formRutaActual.origen)}" />
+        <div class="left-subtabs" role="tablist">
+          <button type="button" class="left-subtab-btn ${subTabRutas === 'planificador' ? 'active' : ''}" data-rutas-tab="planificador">🗺️ Planificador</button>
+          <button type="button" class="left-subtab-btn ${subTabRutas === 'gasolineras' ? 'active' : ''}" data-rutas-tab="gasolineras">⛽ Gasolineras</button>
+          <button type="button" class="left-subtab-btn ${subTabRutas === 'hitos' ? 'active' : ''}" data-rutas-tab="hitos">🌦️ Hitos (${hitosTimeline.length})</button>
+        </div>
+
+        <!-- SUB-PESTAÑA 1: PLANIFICADOR, ESCANDALLO, NAVEGADORES Y RUTAS GUARDADAS -->
+        <div data-rutas-panel="planificador" class="${subTabRutas === 'planificador' ? '' : 'hidden'}" style="display:${subTabRutas === 'planificador' ? 'flex' : 'none'};flex-direction:column;gap:12px;">
+          <div class="card">
+            <h3><span>Planificador de Rutas</span><span class="pill INFO">Auditado</span></h3>
+            <div class="form-grid">
+              <div class="field cp-ac-wrap">
+                <label for="ruta-origen">Origen (CP o población)</label>
+                <input id="ruta-origen" autocomplete="off" value="${esc(formRutaActual.origen)}" placeholder="Ej. 30001 Murcia" />
+                <div class="cp-ac-list hidden" id="ac-ruta-origen"></div>
+              </div>
+              <div class="field cp-ac-wrap">
+                <label for="ruta-parada">Parada intermedia (opcional)</label>
+                <input id="ruta-parada" autocomplete="off" value="${esc(formRutaActual.parada)}" placeholder="Ej. 28756 Somosierra" />
+                <div class="cp-ac-list hidden" id="ac-ruta-parada"></div>
+              </div>
+              <div class="field cp-ac-wrap">
+                <label for="ruta-destino">Destino (CP o población)</label>
+                <input id="ruta-destino" autocomplete="off" value="${esc(formRutaActual.destino)}" placeholder="Ej. 48001 Bilbao" />
+                <div class="cp-ac-list hidden" id="ac-ruta-destino"></div>
+              </div>
+              <div class="field">
+                <label for="ruta-vehiculo">Cabeza Tractora</label>
+                <select id="ruta-vehiculo">
+                  ${vehiculos
+                    .filter((v) => v.estado === 'ACTIVO')
+                    .map((v) => `<option value="${v.id_vehiculo}" ${Number(formRutaActual.idVehiculo) === v.id_vehiculo ? 'selected' : ''}>${esc(v.matricula)} — ${esc(v.marca)}</option>`)
+                    .join('')}
+                </select>
+              </div>
             </div>
-            <div class="field">
-              <label for="ruta-parada">Parada intermedia (opcional)</label>
-              <input id="ruta-parada" list="cp-datalist" value="${esc(formRutaActual.parada)}" />
+
+            <div class="btn-row">
+              <button type="button" class="btn" id="btn-paso1" style="flex:1;">Calcular y trazar ruta</button>
+              <button type="button" class="btn primary" id="btn-paso2" style="flex:1;">Guardar ruta</button>
             </div>
-            <div class="field">
-              <label for="ruta-destino">Destino (CP o población)</label>
-              <input id="ruta-destino" list="cp-datalist" value="${esc(formRutaActual.destino)}" />
+            <div id="ruta-feedback"></div>
+
+            <div class="compare-strip" id="compare-strip">
+              <div class="compare-box" id="cmp-tortuosity">
+                <strong>Estimación Tortuosity Engine (Calibrado)</strong>
+                <div class="cmp-val">${tort ? `${tort.distancia_km} km` : '—'}${tort?.velocidad_media_kmh ? ` <span style="font-size:11px;font-weight:600;color:#94a3b8;">(${tort.velocidad_media_kmh} km/h)</span>` : ''}</div>
+                <div class="cmp-sub">${
+                  tort
+                    ? formatearDesgloseTiempoRuta(tort.duracion_segundos, tort.duracion_con_tacografo_seg)
+                    : 'Introduce origen y destino'
+                }</div>
+              </div>
+              <div class="compare-box" id="cmp-osrm">
+                <strong>Trazado Vial Real (Perfil Camión)</strong>
+                <div class="cmp-val">${osrm ? `${osrm.distancia_km} km` : '—'}${osrm?.velocidad_media_kmh ? ` <span style="font-size:11px;font-weight:600;color:#94a3b8;">(${osrm.velocidad_media_kmh} km/h)</span>` : ''}</div>
+                <div class="cmp-sub">${
+                  osrm
+                    ? `${formatearDesgloseTiempoRuta(osrm.duracion_segundos, osrmTacoTotalSeg || osrm.duracion_segundos)}${desvPct !== null ? ` · desv. ${Number(desvPct) >= 0 ? '+' : ''}${desvPct}%` : ''}`
+                    : 'Pulsa Calcular para trazar'
+                }</div>
+              </div>
             </div>
-            <div class="field">
-              <label for="ruta-vehiculo">Cabeza Tractora</label>
-              <select id="ruta-vehiculo">
-                ${vehiculos
-                  .filter((v) => v.estado === 'ACTIVO')
-                  .map((v) => `<option value="${v.id_vehiculo}" ${Number(formRutaActual.idVehiculo) === v.id_vehiculo ? 'selected' : ''}>${esc(v.matricula)} — ${esc(v.marca)}</option>`)
-                  .join('')}
+          </div>
+
+          <div class="card">
+            <h3><span>Escandallo y Coste del Viaje</span><span class="pill VERDE">Rentabilidad</span></h3>
+            <div class="escandallo-box">
+              <div class="escandallo-inputs">
+                <div class="field" style="margin:0;">
+                  <label for="esc-tarifa">Tarifa porte (€ opcional)</label>
+                  <input id="esc-tarifa" type="number" min="0" step="10" placeholder="Ej. 1250" value="${esc(escandalloRuta.tarifaPorte)}" />
+                </div>
+                <div class="field" style="margin:0;">
+                  <label for="esc-peajes">Peajes estimados (€)</label>
+                  <input id="esc-peajes" type="number" min="0" step="5" value="${Number(escandalloRuta.peajes || 0)}" />
+                </div>
+              </div>
+              <div id="escandallo-resultado"></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3><span>Enviar ruta a navegador</span><span class="pill INFO">Deep Links + QR</span></h3>
+            <div class="nav-dispatch-grid">
+              <button type="button" class="btn sm nav-btn gmaps" data-enviar-nav="GOOGLE_MAPS">Google Maps</button>
+              <button type="button" class="btn sm nav-btn amaps" data-enviar-nav="APPLE_MAPS">Apple Maps</button>
+              <button type="button" class="btn sm nav-btn waze" data-enviar-nav="WAZE">Waze</button>
+              <button type="button" class="btn sm nav-btn gpx" data-enviar-nav="GPX">GPX (Camión)</button>
+            </div>
+            <button type="button" class="btn sm nav-btn qr" id="btn-qr-movil" style="width:100%;margin-bottom:8px;">📱 Generar Código QR para móvil</button>
+            <p class="nav-dispatch-note">
+              Al enviar se marca la ruta como <strong>COMPLETADA</strong> y se registra en <strong>Registro de Viajes</strong> con conductor, vehículo, plataforma y hora. <strong>GPX</strong> conserva el trazado de camión.
+            </p>
+            <div id="envio-nav-feedback"></div>
+          </div>
+
+          <div class="card">
+            <h3>Rutas Guardadas (${rutas.length})</h3>
+            <div class="table-wrap">
+              <table class="tbl">
+                <thead><tr><th>Ruta</th><th>Dist.</th><th>Duración</th><th>Estado</th><th></th></tr></thead>
+                <tbody>
+                  ${rutas
+                    .map(
+                      (r) => `<tr>
+                      <td><strong>${esc(r.nombre_ruta)}</strong></td>
+                      <td>${Number(r.distancia_km).toFixed(0)} km</td>
+                      <td>${formatearDuracionTacografo(r.duracion_segundos)}</td>
+                      <td><span class="pill ${r.estado === 'COMPLETADA' ? 'COMPLETADO' : 'INFO'}">${esc(r.estado || 'PLANIFICADA')}</span></td>
+                      <td><button type="button" class="btn sm" data-clima-ruta="${r.id_ruta}">Ver</button></td>
+                    </tr>`
+                    )
+                    .join('')}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <!-- SUB-PESTAÑA 2: GASOLINERA ÓPTIMA MITECO (ZENTINELGAS) CON FILTROS EN CORREDOR VIAL REAL -->
+        <div data-rutas-panel="gasolineras" class="${subTabRutas === 'gasolineras' ? '' : 'hidden'}" style="display:${subTabRutas === 'gasolineras' ? 'flex' : 'none'};flex-direction:column;gap:12px;">
+          <div class="card" id="card-combustible-ruta">
+            <h3><span>Gasolinera Óptima MITECO (Corredor)</span><span class="pill VERDE" id="fuel-corredor-badge">${
+              ultimoResultadoCombustibleRuta?.estadisticasCorredor?.dentroCorredor
+                ? `${ultimoResultadoCombustibleRuta.ranking?.length || 0} / ${ultimoResultadoCombustibleRuta.estadisticasCorredor.dentroCorredor} en ruta`
+                : 'Proceso Auto 2'
+            }</span></h3>
+            <div class="fuel-controls-row" style="grid-template-columns:1fr 1fr;">
+              <div class="field" style="margin:0;">
+                <label for="fuel-litros-ruta">Litros</label>
+                <input id="fuel-litros-ruta" type="number" min="50" max="1500" step="25" value="${parametrosCombustibleRuta.litros}" />
+              </div>
+              <div class="field" style="margin:0;">
+                <label for="fuel-radio-ruta">Radio en ruta (km)</label>
+                <input id="fuel-radio-ruta" type="number" min="2" max="50" step="2" value="${parametrosCombustibleRuta.radioKm}" />
+              </div>
+            </div>
+            <div class="field" style="margin:0 0 8px 0;">
+              <label for="fuel-criterio-ruta">Criterio de selección</label>
+              <select id="fuel-criterio-ruta">
+                <option value="ahorro_real" ${parametrosCombustibleRuta.criterio !== 'precio' ? 'selected' : ''}>Ahorro real (coste neto incluyendo desvío km × consumo)</option>
+                <option value="precio" ${parametrosCombustibleRuta.criterio === 'precio' ? 'selected' : ''}>Precio más bajo (€/L en surtidor)</option>
               </select>
             </div>
-          </div>
-          <datalist id="cp-datalist">
-            <option value="30001 Murcia"></option>
-            <option value="28001 Madrid"></option>
-            <option value="28756 Somosierra"></option>
-            <option value="48001 Bilbao"></option>
-            <option value="08001 Barcelona"></option>
-            <option value="46001 Valencia"></option>
-            <option value="41001 Sevilla"></option>
-            <option value="50001 Zaragoza"></option>
-            <option value="36201 Vigo"></option>
-            <option value="03001 Alicante"></option>
-            <option value="11201 Algeciras"></option>
-            <option value="20301 Irún"></option>
-          </datalist>
-
-          <div class="btn-row">
-            <button type="button" class="btn" id="btn-paso1" style="flex:1;">Calcular y trazar ruta</button>
-            <button type="button" class="btn primary" id="btn-paso2" style="flex:1;">Guardar ruta</button>
-          </div>
-          <div id="ruta-feedback"></div>
-
-          <div class="compare-strip" id="compare-strip">
-            <div class="compare-box" id="cmp-tortuosity">
-              <strong>Estimación Tortuosity Engine (Calibrado)</strong>
-              <div class="cmp-val">${tort ? `${tort.distancia_km} km` : '—'}${tort?.velocidad_media_kmh ? ` <span style="font-size:11px;font-weight:600;color:#94a3b8;">(${tort.velocidad_media_kmh} km/h)</span>` : ''}</div>
-              <div class="cmp-sub">${
-                tort
-                  ? formatearDesgloseTiempoRuta(tort.duracion_segundos, tort.duracion_con_tacografo_seg)
-                  : 'Introduce origen y destino'
-              }</div>
+            <div class="fuel-interval-bar" title="Cuando está activo, selecciona la gasolinera más económica en cada tramo horario con ventana ±50% (ej. 1h → ±30m, 2h → ±1h)">
+              <label>
+                <input type="checkbox" id="fuel-modo-intervalo" ${parametrosCombustibleRuta.modoIntervalo ? 'checked' : ''} />
+                <span>Más económica cada</span>
+              </label>
+              <div style="display:flex;align-items:center;gap:5px;">
+                <input id="fuel-cada-horas" type="number" min="0.5" max="8" step="0.5" value="${parametrosCombustibleRuta.cadaHoras}" ${parametrosCombustibleRuta.modoIntervalo ? '' : 'disabled'} />
+                <span>h</span>
+                <span class="fuel-ventana-badge" id="fuel-ventana-badge">(±${Math.round(Number(parametrosCombustibleRuta.cadaHoras || 2) * 30)} min)</span>
+              </div>
             </div>
-            <div class="compare-box" id="cmp-osrm">
-              <strong>Trazado Vial Real (Perfil Camión)</strong>
-              <div class="cmp-val">${osrm ? `${osrm.distancia_km} km` : '—'}${osrm?.velocidad_media_kmh ? ` <span style="font-size:11px;font-weight:600;color:#94a3b8;">(${osrm.velocidad_media_kmh} km/h)</span>` : ''}</div>
-              <div class="cmp-sub">${
-                osrm
-                  ? `${formatearDesgloseTiempoRuta(osrm.duracion_segundos, osrmTacoTotalSeg || osrm.duracion_segundos)}${desvPct !== null ? ` · desv. ${Number(desvPct) >= 0 ? '+' : ''}${desvPct}%` : ''}`
-                  : 'Pulsa Calcular para trazar'
-              }</div>
+            <div class="fuel-filter-chips" id="fuel-filter-chips" title="Filtros aplicados exclusivamente sobre la polilínea vial real de la ruta">
+              <button type="button" class="chip-toggle ${filtrosServiciosFuel.abiertasAhora ? 'active' : ''}" data-fuel-filter="abiertasAhora">🟢 Abiertas ahora</button>
+              <button type="button" class="chip-toggle ${filtrosServiciosFuel.abiertaAlPasar ? 'active' : ''}" data-fuel-filter="abiertaAlPasar" title="Calcula la hora exacta de paso desde tu hora de salida (incl. pausas tacógrafo)">🕒 Abierta al pasar</button>
+              <button type="button" class="chip-toggle ${filtrosServiciosFuel.solo24h ? 'active' : ''}" data-fuel-filter="solo24h">🕐 24/7</button>
+              <button type="button" class="chip-toggle ${filtrosServiciosFuel.toilets ? 'active' : ''}" data-fuel-filter="toilets">🚻 Aseos</button>
+              <button type="button" class="chip-toggle ${filtrosServiciosFuel.cafe ? 'active' : ''}" data-fuel-filter="cafe">☕ Cafetería</button>
+              <button type="button" class="chip-toggle ${filtrosServiciosFuel.shop ? 'active' : ''}" data-fuel-filter="shop">🛒 Tienda</button>
+              <button type="button" class="chip-toggle ${filtrosServiciosFuel.carWash ? 'active' : ''}" data-fuel-filter="carWash">🚿 Lavado</button>
+              <button type="button" class="chip-toggle ${filtrosServiciosFuel.air ? 'active' : ''}" data-fuel-filter="air">💨 Aire</button>
+            </div>
+            <button type="button" class="btn primary sm" id="btn-buscar-gasolinera-optima" style="width:100%;margin-bottom:8px;">Buscar gasolineras en ruta</button>
+            <div id="fuel-ruta-resultado">${renderTarjetaCombustibleRuta(ultimoResultadoCombustibleRuta)}</div>
+          </div>
+        </div>
+
+        <!-- SUB-PESTAÑA 3: HITOS DE RUTA Y CLIMA CADA 2H -->
+        <div data-rutas-panel="hitos" class="${subTabRutas === 'hitos' ? '' : 'hidden'}" style="display:${subTabRutas === 'hitos' ? 'flex' : 'none'};flex-direction:column;gap:12px;">
+          <div class="card">
+            <h3><span>Hitos de la Ruta</span><span class="pill INFO" id="hitos-ruta-count">${hitosTimeline.length} hito(s)</span></h3>
+            <div id="taco-paradas-box">
+              ${renderHitosDeRuta(hitosTimeline)}
             </div>
           </div>
-        </div>
 
-        <div class="card">
-          <h3><span>Enviar ruta a navegador</span><span class="pill INFO">Deep Links</span></h3>
-          <div class="nav-dispatch-grid">
-            <button type="button" class="btn sm nav-btn gmaps" data-enviar-nav="GOOGLE_MAPS">Google Maps</button>
-            <button type="button" class="btn sm nav-btn amaps" data-enviar-nav="APPLE_MAPS">Apple Maps</button>
-            <button type="button" class="btn sm nav-btn waze" data-enviar-nav="WAZE">Waze</button>
-            <button type="button" class="btn sm nav-btn gpx" data-enviar-nav="GPX">GPX (Camión)</button>
-          </div>
-          <p class="nav-dispatch-note">
-            Al enviar se marca la ruta como <strong>COMPLETADA</strong> y se registra en <strong>Registro de Viajes</strong> con conductor, vehículo, plataforma y hora. Google Maps, Apple Maps y Waze usan perfil turismo; <strong>GPX</strong> conserva el trazado de camión.
-          </p>
-          <div id="envio-nav-feedback"></div>
-        </div>
-
-        <div class="card">
-          <h3><span>Hitos de la Ruta</span><span class="pill INFO" id="hitos-ruta-count">${hitosTimeline.length} hito(s)</span></h3>
-          <div id="taco-paradas-box">
-            ${renderHitosDeRuta(hitosTimeline)}
-          </div>
-        </div>
-
-        <div class="card">
-          <h3><span>Clima cada 2 h de Conducción</span><span class="pill VERDE">${clima2h.length} puntos</span></h3>
-          <div id="clima-resultados">
-            ${renderTablaClima2h(clima2h)}
-          </div>
-        </div>
-
-        <div class="card">
-          <h3>Rutas Guardadas (${rutas.length})</h3>
-          <div class="table-wrap">
-            <table class="tbl">
-              <thead><tr><th>Ruta</th><th>Dist.</th><th>Duración</th><th>Estado</th><th></th></tr></thead>
-              <tbody>
-                ${rutas
-                  .map(
-                    (r) => `<tr>
-                    <td><strong>${esc(r.nombre_ruta)}</strong></td>
-                    <td>${Number(r.distancia_km).toFixed(0)} km</td>
-                    <td>${formatearDuracionTacografo(r.duracion_segundos)}</td>
-                    <td><span class="pill ${r.estado === 'COMPLETADA' ? 'COMPLETADO' : 'INFO'}">${esc(r.estado || 'PLANIFICADA')}</span></td>
-                    <td><button type="button" class="btn sm" data-clima-ruta="${r.id_ruta}">Ver</button></td>
-                  </tr>`
-                  )
-                  .join('')}
-              </tbody>
-            </table>
+          <div class="card">
+            <h3><span>Clima cada 2 h de Conducción</span><span class="pill VERDE">${clima2h.length} puntos</span></h3>
+            <div id="clima-resultados">
+              ${renderTablaClima2h(clima2h)}
+            </div>
           </div>
         </div>
       </div>
 
       <!-- PANEL DERECHO: MAPA INTERACTIVO A PANTALLA COMPLETA -->
       <div class="routes-right-map">
-        <div class="map-toolbar" style="margin-top:0;">
+        <div class="map-toolbar" style="margin-top:0;flex-wrap:wrap;gap:6px;">
           <span id="map-route-status">
             ${
               osrm
@@ -2035,7 +2337,10 @@ async function renderVistaRutasClima(cont) {
                 : 'Mapa interactivo cargado'
             }
           </span>
-          <div style="display:flex;gap:6px;">
+          <div class="map-layer-toggles">
+            <button type="button" class="layer-toggle-btn ${capasVisiblesMapa.clima ? 'active' : ''}" data-toggle-capa="clima">🌦️ Clima</button>
+            <button type="button" class="layer-toggle-btn ${capasVisiblesMapa.gasolineras ? 'active' : ''}" data-toggle-capa="gasolineras">⛽ Gasolineras</button>
+            <button type="button" class="layer-toggle-btn ${capasVisiblesMapa.tacografo ? 'active' : ''}" data-toggle-capa="tacografo">⏸️ Tacógrafo</button>
             <button type="button" class="btn sm" id="btn-map-theme">${temaMapa === 'dark' ? 'Mapa Claro' : 'Mapa Nocturno'}</button>
             <button type="button" class="btn sm" id="btn-map-fit">Centrar ruta</button>
           </div>
@@ -2063,6 +2368,433 @@ async function renderVistaRutasClima(cont) {
     esConfirmada: true,
   });
 
+  if (ultimoResultadoCombustibleRuta?.modoIntervalo && ultimoResultadoCombustibleRuta?.porTramo2h?.length) {
+    pintarEstacionesCombustibleEnMapa(
+      ultimoResultadoCombustibleRuta.porTramo2h,
+      ultimoResultadoCombustibleRuta.estacionOptima?.codigo_miteco
+    );
+  } else if (ultimoResultadoCombustibleRuta?.ranking?.length) {
+    pintarEstacionesCombustibleEnMapa(
+      ultimoResultadoCombustibleRuta.ranking.slice(0, 12),
+      ultimoResultadoCombustibleRuta.estacionOptima?.codigo_miteco
+    );
+  }
+
+  // 1. Sub-pestañas del panel izquierdo (Planificador | Gasolineras | Hitos y Clima) sin recargar el mapa
+  cont.querySelectorAll('[data-rutas-tab]').forEach((btnTab) => {
+    btnTab.addEventListener('click', () => {
+      subTabRutas = btnTab.dataset.rutasTab;
+      cont.querySelectorAll('[data-rutas-tab]').forEach((b) =>
+        b.classList.toggle('active', b.dataset.rutasTab === subTabRutas)
+      );
+      cont.querySelectorAll('[data-rutas-panel]').forEach((panel) => {
+        const visible = panel.dataset.rutasPanel === subTabRutas;
+        panel.classList.toggle('hidden', !visible);
+        panel.style.display = visible ? 'flex' : 'none';
+      });
+    });
+  });
+
+  // 2. Capas del mapa (Clima, Gasolineras, Tacógrafo)
+  const sincronizarCapasMapa = () => {
+    if (!mapaLeafletInstancia) return;
+    if (grupoClimaMapa) {
+      if (capasVisiblesMapa.clima) grupoClimaMapa.addTo(mapaLeafletInstancia);
+      else mapaLeafletInstancia.removeLayer(grupoClimaMapa);
+    }
+    if (grupoEstacionesCombustibleMapa) {
+      if (capasVisiblesMapa.gasolineras) grupoEstacionesCombustibleMapa.addTo(mapaLeafletInstancia);
+      else mapaLeafletInstancia.removeLayer(grupoEstacionesCombustibleMapa);
+    }
+    if (grupoTacografoMapa) {
+      if (capasVisiblesMapa.tacografo) grupoTacografoMapa.addTo(mapaLeafletInstancia);
+      else mapaLeafletInstancia.removeLayer(grupoTacografoMapa);
+    }
+  };
+  cont.querySelectorAll('[data-toggle-capa]').forEach((btnCapa) => {
+    btnCapa.addEventListener('click', () => {
+      const capa = btnCapa.dataset.toggleCapa;
+      capasVisiblesMapa[capa] = !capasVisiblesMapa[capa];
+      btnCapa.classList.toggle('active', capasVisiblesMapa[capa]);
+      sincronizarCapasMapa();
+    });
+  });
+
+  // 3. Escandallo / Coste estimado del viaje (en vivo)
+  const actualizarEscandalloUI = () => {
+    const boxEsc = document.getElementById('escandallo-resultado');
+    if (!boxEsc) return;
+    const distKm = Number(ultimoAnalisisRuta?.osrm?.distancia_km || ultimoAnalisisRuta?.tortuosity?.distancia_km || 0);
+    if (distKm <= 0) {
+      boxEsc.innerHTML = '<div class="alert" style="margin:0;">Calcula una ruta para estimar el escandallo.</div>';
+      return;
+    }
+    const vehSelId = Number(document.getElementById('ruta-vehiculo')?.value || formRutaActual.idVehiculo);
+    const vehObj = vehiculos.find((v) => Number(v.id_vehiculo) === vehSelId) || vehiculos[0];
+    const consumoL100 = Number(vehObj?.consumo_medio || 30.0);
+    const precioL = Number(ultimoResultadoCombustibleRuta?.estacionOptima?.precio_gasoleo_a || 1.50);
+    const origenPrecio = ultimoResultadoCombustibleRuta?.estacionOptima
+      ? `óptima ZentinelGas (${precioL.toFixed(3)} €/L)`
+      : `ref. (${precioL.toFixed(3)} €/L)`;
+    const peajes = Math.max(0, Number(document.getElementById('esc-peajes')?.value || 0));
+    const tarifaRaw = document.getElementById('esc-tarifa')?.value;
+    const tarifa = tarifaRaw !== '' && tarifaRaw != null ? Math.max(0, Number(tarifaRaw)) : null;
+    escandalloRuta = { tarifaPorte: tarifaRaw ?? '', peajes };
+
+    const litrosEst = (distKm * consumoL100) / 100;
+    const costeFuel = litrosEst * precioL;
+    const costeOp = distKm * 0.45;
+    const costeTotal = costeFuel + costeOp + peajes;
+    const costePorKm = costeTotal / distKm;
+    const margenEur = tarifa != null && tarifa > 0 ? tarifa - costeTotal : null;
+    const margenPct = margenEur != null && tarifa > 0 ? (margenEur / tarifa) * 100 : null;
+
+    boxEsc.innerHTML = `
+      <div style="font-size:10.8px;color:#94a3b8;margin-bottom:6px;">
+        Base: ${distKm.toFixed(0)} km · ${consumoL100.toFixed(1)} L/100 (${litrosEst.toFixed(0)} L) · ${origenPrecio}
+      </div>
+      <div class="escandallo-grid">
+        <div class="escandallo-kv"><span>Combustible est.</span><strong>${costeFuel.toFixed(2)} €</strong></div>
+        <div class="escandallo-kv"><span>Operativo (0,45 €/km)</span><strong>${costeOp.toFixed(2)} €</strong></div>
+        <div class="escandallo-kv total"><span>Coste total viaje</span><strong style="color:#38bdf8;">${costeTotal.toFixed(2)} €</strong></div>
+        <div class="escandallo-kv"><span>Coste por km</span><strong>${costePorKm.toFixed(3)} €/km</strong></div>
+        ${
+          margenEur != null
+            ? `<div class="escandallo-kv ${margenEur >= 0 ? 'margen-ok' : 'margen-neg'}" style="grid-column:1 / -1;">
+                <span>Margen estimado del porte</span>
+                <strong style="color:${margenEur >= 0 ? '#4ade80' : '#fca5a5'};">${margenEur >= 0 ? '+' : ''}${margenEur.toFixed(2)} € (${margenPct.toFixed(1)}%)</strong>
+              </div>`
+            : ''
+        }
+      </div>
+    `;
+  };
+  actualizarEscandalloUI();
+  document.getElementById('esc-tarifa')?.addEventListener('input', actualizarEscandalloUI);
+  document.getElementById('esc-peajes')?.addEventListener('input', actualizarEscandalloUI);
+  document.getElementById('ruta-vehiculo')?.addEventListener('change', actualizarEscandalloUI);
+
+  // 4. Botón Código QR para enviar ruta al móvil
+  document.getElementById('btn-qr-movil')?.addEventListener('click', () => {
+    const hitosEnvio = ultimoAnalisisRuta?.hitos || [];
+    if (hitosEnvio.length < 2) {
+      const fbNav = document.getElementById('envio-nav-feedback');
+      if (fbNav) fbNav.innerHTML = '<div class="alert err">Calcula o selecciona primero una ruta para generar su QR.</div>';
+      return;
+    }
+    abrirModalQrRuta(hitosEnvio, ultimoAnalisisRuta?.nombreRuta || 'Ruta 3T');
+  });
+
+  // 5. Filtros de disponibilidad, hora de paso, servicios OSM y modo por intervalo (±50%) sobre la polilínea vial real OSRM
+  const actualizarBadgeVentana = () => {
+    const hVal = Math.max(0.5, Math.min(8, Number(String(document.getElementById('fuel-cada-horas')?.value || parametrosCombustibleRuta.cadaHoras || '2').replace(',', '.')) || 2));
+    const minMitad = Math.round(hVal * 30);
+    const badgeV = document.getElementById('fuel-ventana-badge');
+    if (badgeV) {
+      badgeV.textContent = minMitad >= 60 && minMitad % 60 === 0 ? `(±${minMitad / 60} h)` : `(±${minMitad} min)`;
+    }
+  };
+
+  const aplicarFiltrosGasolinerasUI = () => {
+    actualizarBadgeVentana();
+    if (!ultimoResultadoCombustibleRuta) return;
+    const base = ultimoResultadoCombustibleRuta.rankingCompleto || ultimoResultadoCombustibleRuta.ranking || [];
+    const criterio = document.getElementById('fuel-criterio-ruta')?.value === 'precio' ? 'precio' : 'ahorro_real';
+    const modoIntervalo = Boolean(document.getElementById('fuel-modo-intervalo')?.checked);
+    const cadaHorasRaw = String(document.getElementById('fuel-cada-horas')?.value || parametrosCombustibleRuta.cadaHoras || '2').replace(',', '.');
+    const cadaHoras = Math.max(0.5, Math.min(8, Number(cadaHorasRaw) || 2));
+    parametrosCombustibleRuta.criterio = criterio;
+    parametrosCombustibleRuta.modoIntervalo = modoIntervalo;
+    parametrosCombustibleRuta.cadaHoras = cadaHoras;
+
+    const longPoliKm =
+      ultimoResultadoCombustibleRuta.estadisticasCorredor?.longitudPolilineaKm ||
+      ultimoAnalisisRuta?.osrm?.distancia_km ||
+      ultimoAnalisisRuta?.tortuosity?.distancia_km ||
+      0;
+
+    // Enriquecer cada estación del corredor con su hora exacta de paso (salida + tacógrafo) y estado "abierta al pasar"
+    enriquecerEtasEstacionesEnRuta(base, ultimoAnalisisRuta, longPoliKm);
+
+    const filtradas = filtrarEstacionesPorServicios(base, filtrosServiciosFuel);
+    filtradas.sort((a, b) =>
+      criterio === 'precio'
+        ? a.precio_gasoleo_a - b.precio_gasoleo_a || a.coste_neto - b.coste_neto || a.desvio_km - b.desvio_km
+        : a.coste_neto - b.coste_neto || a.precio_gasoleo_a - b.precio_gasoleo_a || a.desvio_km - b.desvio_km
+    );
+
+    ultimoResultadoCombustibleRuta.ranking = filtradas;
+    ultimoResultadoCombustibleRuta.estacionOptima = filtradas[0] || null;
+    ultimoResultadoCombustibleRuta.criterio = criterio;
+    ultimoResultadoCombustibleRuta.modoIntervalo = modoIntervalo;
+    ultimoResultadoCombustibleRuta.cadaHoras = cadaHoras;
+
+    const puntosClimaActivos = ultimoAnalisisRuta?.clima2h || [];
+    const durRutaSeg = ultimoAnalisisRuta?.osrm?.duracion_segundos || ultimoAnalisisRuta?.tortuosity?.duracion_segundos || 0;
+
+    ultimoResultadoCombustibleRuta.porTramo2h = modoIntervalo
+      ? seleccionarGasolinerasPorIntervaloHorario(
+          filtradas,
+          longPoliKm,
+          durRutaSeg,
+          cadaHoras,
+          puntosClimaActivos,
+          criterio
+        )
+      : [];
+
+    const boxRes = document.getElementById('fuel-ruta-resultado');
+    const badgeEl = document.getElementById('fuel-corredor-badge');
+    if (boxRes) boxRes.innerHTML = renderTarjetaCombustibleRuta(ultimoResultadoCombustibleRuta);
+    if (badgeEl) {
+      badgeEl.textContent = `${filtradas.length} / ${base.length} en ruta`;
+    }
+    if (modoIntervalo && ultimoResultadoCombustibleRuta.porTramo2h.length > 0) {
+      pintarEstacionesCombustibleEnMapa(
+        ultimoResultadoCombustibleRuta.porTramo2h,
+        ultimoResultadoCombustibleRuta.estacionOptima?.codigo_miteco
+      );
+    } else if (filtradas.length > 0) {
+      pintarEstacionesCombustibleEnMapa(filtradas.slice(0, 12), filtradas[0]?.codigo_miteco);
+    } else {
+      pintarEstacionesCombustibleEnMapa([], null);
+    }
+    actualizarEscandalloUI();
+  };
+
+  document.getElementById('fuel-modo-intervalo')?.addEventListener('change', (ev) => {
+    const inpCada = document.getElementById('fuel-cada-horas');
+    if (inpCada) inpCada.disabled = !ev.target.checked;
+    aplicarFiltrosGasolinerasUI();
+  });
+  document.getElementById('fuel-cada-horas')?.addEventListener('input', aplicarFiltrosGasolinerasUI);
+  document.getElementById('fuel-criterio-ruta')?.addEventListener('change', aplicarFiltrosGasolinerasUI);
+
+  cont.querySelectorAll('[data-fuel-filter]').forEach((chip) => {
+    chip.addEventListener('click', () => {
+      const k = chip.dataset.fuelFilter;
+      filtrosServiciosFuel[k] = !filtrosServiciosFuel[k];
+      chip.classList.toggle('active', filtrosServiciosFuel[k]);
+      aplicarFiltrosGasolinerasUI();
+    });
+  });
+
+  // Botón Proceso Automatizado 2 — Gasolinera Óptima MITECO (ZentinelGas Worker)
+  const btnBuscarFuel = document.getElementById('btn-buscar-gasolinera-optima');
+  if (btnBuscarFuel) {
+    btnBuscarFuel.addEventListener('click', async () => {
+      const boxRes = document.getElementById('fuel-ruta-resultado');
+      const badgeEl = document.getElementById('fuel-corredor-badge');
+      const litros = Math.max(50, Number(document.getElementById('fuel-litros-ruta')?.value || 300));
+      const radioKm = Math.max(2, Number(document.getElementById('fuel-radio-ruta')?.value || 20));
+      const modoIntervalo = Boolean(document.getElementById('fuel-modo-intervalo')?.checked);
+      const cadaHorasRaw = String(document.getElementById('fuel-cada-horas')?.value || '2').replace(',', '.');
+      const cadaHoras = Math.max(0.5, Math.min(8, Number(cadaHorasRaw) || 2));
+      const criterio = document.getElementById('fuel-criterio-ruta')?.value === 'precio' ? 'precio' : 'ahorro_real';
+      parametrosCombustibleRuta = { litros, radioKm, cadaHoras, modoIntervalo, criterio };
+
+      const geomOsrm = ultimoAnalisisRuta?.osrm?.geometria;
+      const tieneGeomReal =
+        (Array.isArray(geomOsrm) && geomOsrm.length >= 2) ||
+        (geomOsrm && Array.isArray(geomOsrm.coordinates) && geomOsrm.coordinates.length >= 2);
+      const poli = tieneGeomReal
+        ? geomOsrm
+        : (ultimoAnalisisRuta?.hitos || []).map((h) => [Number(h.lat), Number(h.lon)]);
+
+      const numPuntosPoli = Array.isArray(poli) ? poli.length : poli?.coordinates?.length || 0;
+      if (numPuntosPoli < 2) {
+        if (boxRes) boxRes.innerHTML = '<div class="alert err">Calcula o selecciona primero una ruta.</div>';
+        return;
+      }
+
+      btnBuscarFuel.disabled = true;
+      btnBuscarFuel.textContent = 'Escaneando...';
+      if (boxRes) {
+        boxRes.innerHTML = '<div class="alert">Escaneando catálogo MITECO (>11.500 estaciones) vía ZentinelGas en corredor de ' + radioKm + ' km...</div>';
+      }
+
+      try {
+        const vehSelId = Number(document.getElementById('ruta-vehiculo')?.value || formRutaActual.idVehiculo);
+        const vehObj = vehiculos.find((v) => Number(v.id_vehiculo) === vehSelId) || vehiculos[0];
+        const consumoVeh = Number(vehObj?.consumo_medio || 31.5);
+
+        const resFuel = await ejecutarProcesoGasolineraOptima(db, {
+          polilinea: poli,
+          clienteCatalogo: clienteCombustible,
+          radioKm,
+          litrosRepostaje: litros,
+          consumoL100Km: consumoVeh,
+          costeOperativoKm: 0.45,
+          topAPersistir: 5,
+          validarVigenciaEstricta: false,
+          sesion: sesionActual,
+        });
+
+        // Preservar el conjunto completo ya filtrado sobre la polilínea vial real OSRM para filtros instantáneos
+        resFuel.rankingCompleto = [...(resFuel.ranking || [])];
+        resFuel.cadaHoras = cadaHoras;
+        resFuel.criterio = criterio;
+        ultimoResultadoCombustibleRuta = resFuel;
+        aplicarFiltrosGasolinerasUI();
+
+        // Persistir también en estacion_serv las gasolineras seleccionadas por tramo
+        for (const tramo of ultimoResultadoCombustibleRuta.porTramo2h || []) {
+          if (tramo.estacion) {
+            const g = await upsertEstacionServicio(db, tramo.estacion);
+            tramo.estacion.id_estacion = g?.id_estacion ?? tramo.estacion.id_estacion;
+          }
+        }
+        if (ultimoResultadoCombustibleRuta.estacionOptima) {
+          enfocarHitoEnMapa(construirEventoHudEstacion(ultimoResultadoCombustibleRuta.estacionOptima, true));
+        }
+      } catch (err) {
+        if (boxRes) boxRes.innerHTML = `<div class="alert err">Error consultando catálogo MITECO: ${esc(err.message)}</div>`;
+      } finally {
+        btnBuscarFuel.disabled = false;
+        btnBuscarFuel.textContent = 'Buscar gasolineras en ruta';
+      }
+    });
+  }
+
+  // Clics delegados dentro de la tarjeta de combustible en ruta (zoom + HUD, añadir como parada o registrar repostaje)
+  const anadirEstacionComoParada = async (est) => {
+    if (!est || !ultimoAnalisisRuta?.hitos || ultimoAnalisisRuta.hitos.length < 2) return;
+    const hitosActuales = [...ultimoAnalisisRuta.hitos];
+    const nuevaParada = {
+      orden: hitosActuales.length,
+      tipo_hito: 'PARADA',
+      poblacion: `⛽ ${est.rotulo}${est.localidad ? ` (${est.localidad})` : ''}`,
+      lat: Number(est.lat),
+      lon: Number(est.lon),
+      eta_estimada: new Date().toISOString(),
+      tiempo_estancia_min: 20,
+    };
+    // Insertar en el orden real a lo largo de la ruta según km acumulado (evitando zig-zag si ya hay paradas)
+    const kmNueva = Number.isFinite(Number(est.km_ruta_aprox))
+      ? Number(est.km_ruta_aprox)
+      : calcularDistanciaHaversine(hitosActuales[0], nuevaParada);
+    const legsPrev = ultimoAnalisisRuta?.osrm?.legs;
+    let insertIdx = hitosActuales.length - 1;
+    let acumKmLeg = 0;
+    for (let i = 1; i < hitosActuales.length - 1; i++) {
+      const kmExistente =
+        Array.isArray(legsPrev) && legsPrev[i - 1]
+          ? (acumKmLeg += Number(legsPrev[i - 1].distance || 0) / 1000)
+          : calcularDistanciaHaversine(hitosActuales[0], hitosActuales[i]);
+      if (kmNueva < kmExistente) {
+        insertIdx = i;
+        break;
+      }
+    }
+    hitosActuales.splice(insertIdx, 0, nuevaParada);
+    hitosActuales.forEach((h, i) => {
+      h.orden = i + 1;
+      h.tipo_hito = i === 0 ? 'ORIGEN' : i === hitosActuales.length - 1 ? 'DESTINO' : 'PARADA';
+    });
+    const boxRes = document.getElementById('fuel-ruta-resultado');
+    if (boxRes) {
+      boxRes.insertAdjacentHTML('afterbegin', `<div class="alert">Recalculando trazado vial real OSRM pasando por <strong>${esc(est.rotulo)}</strong>...</div>`);
+    }
+    const salidaIso = ultimoAnalisisRuta.fechaSalida || new Date().toISOString();
+    const nuevoAnalisis = await analizarCorredorCompleto(hitosActuales, salidaIso);
+    nuevoAnalisis.idRuta = ultimoAnalisisRuta.idRuta || null;
+    nuevoAnalisis.nombreRuta = ultimoAnalisisRuta.nombreRuta || `${hitosActuales[0].poblacion} → ${hitosActuales[hitosActuales.length - 1].poblacion}`;
+    ultimoAnalisisRuta = nuevoAnalisis;
+    formRutaActual.parada = `${est.cp || ''} ${est.localidad || est.rotulo}`.trim();
+    subTabRutas = 'hitos';
+    await renderVistaRutasClima(cont);
+  };
+
+  const fuelBoxCont = document.getElementById('fuel-ruta-resultado');
+  if (fuelBoxCont) {
+    fuelBoxCont.addEventListener('click', async (e) => {
+      const btnParadaOpt = e.target.closest('[data-anadir-parada-optima]');
+      if (btnParadaOpt) {
+        e.stopPropagation();
+        await anadirEstacionComoParada(ultimoResultadoCombustibleRuta?.estacionOptima);
+        return;
+      }
+      const btnParadaAlt = e.target.closest('[data-anadir-parada-rank-idx]');
+      if (btnParadaAlt) {
+        e.stopPropagation();
+        const rIdx = Number(btnParadaAlt.dataset.anadirParadaRankIdx);
+        await anadirEstacionComoParada(ultimoResultadoCombustibleRuta?.ranking?.[rIdx]);
+        return;
+      }
+      const btnParadaTramo = e.target.closest('[data-anadir-parada-tramo-idx]');
+      if (btnParadaTramo) {
+        e.stopPropagation();
+        const tIdx = Number(btnParadaTramo.dataset.anadirParadaTramoIdx);
+        await anadirEstacionComoParada(ultimoResultadoCombustibleRuta?.porTramo2h?.[tIdx]?.estacion);
+        return;
+      }
+      const btnRepTramo = e.target.closest('[data-registrar-tramo-idx]');
+      if (btnRepTramo) {
+        e.stopPropagation();
+        const tIdx = Number(btnRepTramo.dataset.registrarTramoIdx);
+        const est = ultimoResultadoCombustibleRuta?.porTramo2h?.[tIdx]?.estacion;
+        if (est) {
+          formRepostajePrefill = {
+            id_estacion: est.id_estacion || null,
+            precio_litro: est.precio_gasoleo_a,
+            litros: parametrosCombustibleRuta.litros,
+            id_ruta: ultimoAnalisisRuta?.idRuta || null,
+            id_vehiculo: Number(document.getElementById('ruta-vehiculo')?.value || formRutaActual.idVehiculo) || null,
+            estacion_rotulo: est.rotulo,
+          };
+          vistaActiva = 'combustible';
+          try { localStorage.setItem(STORAGE_VISTA_KEY, vistaActiva); } catch {}
+          renderSidebar();
+          await renderVistaActual();
+        }
+        return;
+      }
+      const btnRep = e.target.closest('[data-registrar-repostaje-idx]');
+      if (btnRep) {
+        const idx = Number(btnRep.dataset.registrarRepostajeIdx);
+        const est = ultimoResultadoCombustibleRuta?.ranking?.[idx];
+        if (est) {
+          formRepostajePrefill = {
+            id_estacion: est.id_estacion || null,
+            precio_litro: est.precio_gasoleo_a,
+            litros: parametrosCombustibleRuta.litros,
+            id_ruta: ultimoAnalisisRuta?.idRuta || null,
+            id_vehiculo: Number(document.getElementById('ruta-vehiculo')?.value || formRutaActual.idVehiculo) || null,
+            estacion_rotulo: est.rotulo,
+          };
+          vistaActiva = 'combustible';
+          try { localStorage.setItem(STORAGE_VISTA_KEY, vistaActiva); } catch {}
+          renderSidebar();
+          await renderVistaActual();
+        }
+        return;
+      }
+      const btnVerTramo = e.target.closest('[data-ver-tramo-idx]');
+      if (btnVerTramo) {
+        const tIdx = Number(btnVerTramo.dataset.verTramoIdx);
+        const tramo = ultimoResultadoCombustibleRuta?.porTramo2h?.[tIdx];
+        if (tramo?.estacion) {
+          fuelBoxCont.querySelectorAll('.fuel-alt-item.is-active').forEach((el) => el.classList.remove('is-active'));
+          if (btnVerTramo.classList.contains('fuel-alt-item')) btnVerTramo.classList.add('is-active');
+          const esGlobalOpt =
+            tramo.estacion.codigo_miteco === ultimoResultadoCombustibleRuta?.estacionOptima?.codigo_miteco;
+          enfocarHitoEnMapa(construirEventoHudEstacion(tramo.estacion, esGlobalOpt, tramo));
+        }
+        return;
+      }
+      const btnVer = e.target.closest('[data-ver-estacion-idx]');
+      if (btnVer) {
+        const idx = Number(btnVer.dataset.verEstacionIdx);
+        const est = ultimoResultadoCombustibleRuta?.ranking?.[idx];
+        if (est) {
+          fuelBoxCont.querySelectorAll('.fuel-alt-item.is-active').forEach((el) => el.classList.remove('is-active'));
+          if (btnVer.classList.contains('fuel-alt-item')) btnVer.classList.add('is-active');
+          enfocarHitoEnMapa(construirEventoHudEstacion(est, idx === 0));
+        }
+      }
+    });
+  }
+
   // Si entramos por primera vez, cargar clima cada 2h en segundo plano sin bloquear el mapa
   if (cargarClimaEnSegundoPlano && hitosMapa.length >= 2) {
     const durBase = osrm?.duracion_segundos || tort?.duracion_segundos || 0;
@@ -2076,6 +2808,7 @@ async function renderVistaRutasClima(cont) {
         hitos: hitosMapa,
         paradasTacografo: paradasTaco,
         clima2h: ptsClima,
+        osrm,
         fechaSalidaIso: analisis?.fechaSalida || hitosMapa[0]?.eta_estimada || new Date().toISOString(),
         duracionConduccionSeg: durBase,
         distanciaKm: osrm?.distancia_km || tort?.distancia_km || 0,
@@ -2084,7 +2817,7 @@ async function renderVistaRutasClima(cont) {
       if (tacoBoxBg) tacoBoxBg.innerHTML = renderHitosDeRuta(hitosActualizados);
       const hitosCountBg = document.getElementById('hitos-ruta-count');
       if (hitosCountBg) hitosCountBg.textContent = `${hitosActualizados.length} hito(s)`;
-      if (mapaLeafletInstancia && grupoCapasExtraMapa && window.L) {
+      if (mapaLeafletInstancia && grupoClimaMapa && window.L) {
         const L = window.L;
         ptsClima.forEach((c, idx) => {
           const clave = `clima-${c.indice ?? idx}`;
@@ -2093,13 +2826,14 @@ async function renderVistaRutasClima(cont) {
             className: 'tt-custom-icon',
             html: `<div class="weather-2h-pin ${esc(c.nivel_alerta)}">${esc(icono)} ${c.horas}h · ${Number(c.temperatura).toFixed(0)}°C</div>`,
             iconSize: [96, 22],
-            iconAnchor: [48, 11],
+            iconAnchor: [-10, 11],
           });
-          const m = L.marker([c.lat, c.lon + 0.14], { icon });
+          const m = L.marker([c.lat, c.lon], { icon, zIndexOffset: 200 });
           m.on('click', () => activarHitoDesdeMapa(clave));
-          grupoCapasExtraMapa.addLayer(m);
+          grupoClimaMapa.addLayer(m);
           marcadoresPorClaveMapa.set(clave, m);
         });
+        actualizarCentroAlertas();
       }
     });
   }
@@ -2204,6 +2938,10 @@ async function renderVistaRutasClima(cont) {
     if (el) {
       el.addEventListener('input', actualizarEstimacionInstantanea);
       el.addEventListener('change', actualizarEstimacionInstantanea);
+      vincularAutocompletadoCP(id, () => {
+        actualizarEstimacionInstantanea();
+        actualizarEscandalloUI();
+      });
     }
   });
 
@@ -2579,6 +3317,704 @@ function renderTablaClima(registros, hitos = []) {
 // =====================================================================
 // VISTA 3: MOTOR NORMATIVO DE TACÓGRAFO CE 561/2006 (SPRINT 3)
 // =====================================================================
+let grupoEstacionesCombustibleMapa = null;
+
+/**
+ * Genera puntos cada `cadaHoras` de conducción a lo largo del kilometraje real de la ruta
+ * (`est.km_ruta_aprox`) y selecciona la gasolinera más económica dentro de una ventana
+ * del ±50% del intervalo seleccionado (ej. 1h → -30m/+30m; 2h → -1h/+1h).
+ */
+function seleccionarGasolinerasPorIntervaloHorario(
+  ranking = [],
+  longitudRutaKm = 0,
+  duracionSeg = 0,
+  cadaHoras = 2,
+  clima2h = [],
+  criterio = 'ahorro_real'
+) {
+  if (!Array.isArray(ranking) || ranking.length === 0) return [];
+  const durTotal = Math.max(3600, Number(duracionSeg || 7200));
+  const durTotalHoras = durTotal / 3600;
+  const intervaloHoras = Math.max(0.5, Number(cadaHoras || 2));
+  const pasoSeg = Math.round(intervaloHoras * 3600);
+
+  const maxKmEst = ranking.reduce((m, e) => Math.max(m, Number(e.km_ruta_aprox || 0)), 0);
+  const distTotalKm = Math.max(1, Number(longitudRutaKm || 0), maxKmEst);
+  const velMediaKmH = distTotalKm / durTotalHoras;
+  const ventanaHoras = intervaloHoras * 0.5; // ±50% del intervalo: 1h -> ±30m, 2h -> ±1h, 1.5h -> ±45m
+  const ventanaKm = ventanaHoras * velMediaKmH;
+
+  const marcasSeg = [0];
+  for (let s = pasoSeg; s < durTotal - 900; s += pasoSeg) {
+    marcasSeg.push(s);
+  }
+  marcasSeg.push(durTotal);
+
+  const tramos = [];
+  const usadas = new Set();
+
+  for (let idx = 0; idx < marcasSeg.length; idx += 1) {
+    const seg = marcasSeg[idx];
+    const horas = Number((seg / 3600).toFixed(1));
+    const fraccion = durTotal > 0 ? seg / durTotal : 0;
+    const kmObjetivo = distTotalKm * fraccion;
+    const kmMin = Math.max(0, kmObjetivo - ventanaKm);
+    const kmMax = Math.min(distTotalKm, kmObjetivo + ventanaKm);
+
+    // Asociar el punto de clima más cercano en horas si existe
+    let climaCercano = null;
+    let mejorDiffH = Infinity;
+    for (const c of clima2h || []) {
+      const diff = Math.abs(Number(c.horas || 0) - horas);
+      if (diff < mejorDiffH) {
+        mejorDiffH = diff;
+        climaCercano = c;
+      }
+    }
+
+    // Estaciones dentro del corredor cuya proyección sobre la ruta está en ±30 min
+    let candidatas = ranking.filter((est) => {
+      const kmE = Number(est.km_ruta_aprox);
+      return Number.isFinite(kmE) && kmE >= kmMin && kmE <= kmMax;
+    });
+
+    // Si en un tramo muy despoblado no hubiera en ±30 min, ampliar progresivamente a ±60 min
+    if (candidatas.length === 0) {
+      candidatas = ranking.filter((est) => {
+        const kmE = Number(est.km_ruta_aprox);
+        return Number.isFinite(kmE) && kmE >= kmObjetivo - ventanaKm * 2 && kmE <= kmObjetivo + ventanaKm * 2;
+      });
+    }
+    if (candidatas.length === 0) continue;
+
+    // Preferir no repetir exactamente la misma estación de un tramo anterior si hay otra candidata en la ventana
+    const noRepetidas = candidatas.filter((est) => !usadas.has(est.codigo_miteco));
+    const pool = noRepetidas.length > 0 ? noRepetidas : candidatas;
+
+    pool.sort((a, b) => {
+      if (criterio === 'precio') {
+        return (
+          a.precio_gasoleo_a - b.precio_gasoleo_a ||
+          a.coste_neto - b.coste_neto ||
+          Math.abs(Number(a.km_ruta_aprox || 0) - kmObjetivo) - Math.abs(Number(b.km_ruta_aprox || 0) - kmObjetivo)
+        );
+      }
+      return (
+        a.coste_neto - b.coste_neto ||
+        a.precio_gasoleo_a - b.precio_gasoleo_a ||
+        Math.abs(Number(a.km_ruta_aprox || 0) - kmObjetivo) - Math.abs(Number(b.km_ruta_aprox || 0) - kmObjetivo)
+      );
+    });
+
+    const ganadora = pool[0];
+    if (ganadora.codigo_miteco) usadas.add(ganadora.codigo_miteco);
+    const kmReal = Math.round(Number(ganadora.km_ruta_aprox || kmObjetivo));
+    const diffMin = Math.round(((Number(ganadora.km_ruta_aprox || kmObjetivo) - kmObjetivo) / Math.max(1, velMediaKmH)) * 60);
+
+    tramos.push({
+      horas,
+      kmObjetivo: Math.round(kmObjetivo),
+      kmEstacion: kmReal,
+      diffMin,
+      etiquetaClima: climaCercano?.etiqueta || `${horas}h en ruta`,
+      iconoClima: climaCercano ? climaCercano.icono || obtenerIconoClima(climaCercano) : '🛣️',
+      tempClima: climaCercano?.temperatura ?? null,
+      alertaClima: climaCercano?.nivel_alerta || 'VERDE',
+      distanciaAlClimaKm: Math.abs(Math.round(kmReal - kmObjetivo)),
+      estacion: ganadora,
+    });
+  }
+
+  return tramos;
+}
+
+function construirEventoHudEstacion(est, esOptima = false, tramo2h = null) {
+  if (!est) return null;
+  const desg = est.desglose_coste || {};
+  const servicios = [];
+  if (est.servicios) {
+    if (est.servicios.shop) servicios.push('Tienda');
+    if (est.servicios.cafe) servicios.push('Cafetería');
+    if (est.servicios.toilets) servicios.push('Aseos');
+    if (est.servicios.carWash) servicios.push('Lavado');
+    if (est.servicios.air) servicios.push('Aire');
+  }
+  const precioTotalRepostaje =
+    desg.coste_repostaje_eur != null
+      ? Number(desg.coste_repostaje_eur)
+      : Number((Number(est.precio_gasoleo_a) * Number(parametrosCombustibleRuta.litros || 300)).toFixed(2));
+  const costeDesvioEur = Number(desg.coste_desvio_total_eur ?? Math.max(0, Number(est.coste_neto) - precioTotalRepostaje));
+
+  const metricas = [
+    { label: 'Precio real (€/L)', value: `${Number(est.precio_gasoleo_a).toFixed(3)} €/L` },
+    { label: `Precio total (${desg.litros_repostaje || parametrosCombustibleRuta.litros} L)`, value: `${precioTotalRepostaje.toFixed(2)} €` },
+    { label: 'Precio neto total (+desvío)', value: `${Number(est.coste_neto).toFixed(2)} €` },
+    { label: 'Desvío (km · coste)', value: `${Number(est.desvio_km || 0).toFixed(1)} km (+${costeDesvioEur.toFixed(2)} €)` },
+  ];
+  if (desg.coste_efectivo_litro_eur != null) {
+    metricas.push({ label: 'Coste efectivo/L', value: `${Number(desg.coste_efectivo_litro_eur).toFixed(3)} €/L` });
+  }
+  if (tramo2h) {
+    metricas.push({
+      label: `Tramo (${tramo2h.horas}h)`,
+      value: `${tramo2h.iconoClima} ${tramo2h.tempClima != null ? `${Number(tramo2h.tempClima).toFixed(1)} °C · ` : ''}km ${tramo2h.kmEstacion ?? tramo2h.kmObjetivo}`,
+    });
+  }
+  if (est.ahorro_vs_media_eur != null) {
+    metricas.push({ label: 'Ahorro vs media', value: `${est.ahorro_vs_media_eur >= 0 ? '+' : ''}${Number(est.ahorro_vs_media_eur).toFixed(2)} €` });
+  }
+  if (est.eta_paso_iso) {
+    const estPasoTxt =
+      est.abierta_al_pasar === true
+        ? '🟢 Abierta al pasar'
+        : est.abierta_al_pasar === false
+          ? '🔴 Cerrada al pasar'
+          : 'Sin confirmar';
+    metricas.push({ label: 'Paso estimado', value: `${formatearHoraLocalYUtc(est.eta_paso_iso)} · ${estPasoTxt}` });
+  }
+  if (est.horario) {
+    metricas.push({ label: 'Horario', value: String(est.horario).slice(0, 26) });
+  }
+  if (servicios.length > 0) {
+    metricas.push({ label: 'Servicios OSM', value: servicios.join(', ') });
+  }
+  return {
+    tipo: esOptima ? 'inicio' : 'parada',
+    icono: esOptima ? '⭐⛽' : '⛽',
+    lat: Number(est.lat),
+    lon: Number(est.lon),
+    titulo: `${tramo2h ? `${tramo2h.horas}h · ` : esOptima ? 'Óptima · ' : ''}${est.rotulo}`,
+    badge: esOptima ? 'ÓPTIMA GLOBAL' : tramo2h ? `MÁS ECONÓMICA ${tramo2h.horas}H` : `#${est.posicion_ranking || ''} EN CORREDOR`,
+    subtitulo: `${est.direccion || ''} · ${est.localidad || ''}${est.provincia ? ` (${est.provincia})` : ''}`,
+    metricas,
+    motivo: esOptima
+      ? `Selección óptima global MITECO (cód. ${est.codigo_miteco || '—'}): ahorra ${Number(est.ahorro_vs_maximo_eur || 0).toFixed(2)} € frente a la más cara del corredor.`
+      : tramo2h
+        ? `Más económica cerca del hito meteorológico ${tramo2h.etiquetaClima} (a ${tramo2h.distanciaAlClimaKm} km · cód. MITECO ${est.codigo_miteco || '—'}).`
+        : `Alternativa en corredor a ${Number(est.distancia_corredor_km || 0).toFixed(1)} km del trazado (cód. MITECO ${est.codigo_miteco || '—'}).`,
+  };
+}
+
+function pintarEstacionesCombustibleEnMapa(items = [], codigoOptimaGlobal = null) {
+  if (!mapaLeafletInstancia || !window.L) return;
+  const L = window.L;
+  if (grupoEstacionesCombustibleMapa) {
+    mapaLeafletInstancia.removeLayer(grupoEstacionesCombustibleMapa);
+    grupoEstacionesCombustibleMapa = null;
+  }
+  grupoEstacionesCombustibleMapa = L.layerGroup();
+  if (capasVisiblesMapa.gasolineras) {
+    grupoEstacionesCombustibleMapa.addTo(mapaLeafletInstancia);
+  }
+
+  const pintadas = new Set();
+  items.forEach((item, idx) => {
+    const esTramo = Boolean(item?.estacion);
+    const est = esTramo ? item.estacion : item;
+    if (!est) return;
+    const clave = est.codigo_miteco || `${est.lat},${est.lon}`;
+    if (pintadas.has(clave)) return;
+    pintadas.add(clave);
+
+    const esOptima = codigoOptimaGlobal ? est.codigo_miteco === codigoOptimaGlobal : idx === 0;
+    const etiquetaHora = esTramo ? `${item.horas}h · ` : '';
+    const icon = L.divIcon({
+      className: 'tt-custom-icon',
+      html: `<div class="fuel-pin${esOptima ? ' optima' : ''}">${esOptima ? '★ ' : ''}⛽ ${etiquetaHora}${Number(est.precio_gasoleo_a).toFixed(3)}€</div>`,
+      iconSize: [0, 0],
+      iconAnchor: [118, 11],
+    });
+    // Coordenada REAL exacta de la gasolinera (desplazamiento solo en píxeles a la izquierda para no tapar el clima ni alejarse al hacer zoom)
+    const m = L.marker([Number(est.lat), Number(est.lon)], { icon, zIndexOffset: esOptima ? 400 : 320 });
+    m.on('click', () => enfocarHitoEnMapa(construirEventoHudEstacion(est, esOptima, esTramo ? item : null)));
+    grupoEstacionesCombustibleMapa.addLayer(m);
+  });
+}
+
+function renderTarjetaCombustibleRuta(res) {
+  if (!res) {
+    return '<div class="alert" style="margin:0;">Pulsa <strong>Buscar gasolineras en ruta</strong> para escanear todas las estaciones del corredor y localizar la más económica absoluta · <em>Ofrecido por ZentinelGas</em>.</div>';
+  }
+  if (!res.estacionOptima) {
+    return '<div class="alert warn" style="margin:0;">No se encontraron estaciones que cumplan los filtros activos dentro del corredor vial. Prueba desactivando algún filtro o ampliando el radio.</div>';
+  }
+  const opt = res.estacionOptima;
+  const optDesg = opt.desglose_coste || {};
+  const optTotalSinDesvio =
+    optDesg.coste_repostaje_eur != null
+      ? Number(optDesg.coste_repostaje_eur)
+      : Number((Number(opt.precio_gasoleo_a) * Number(parametrosCombustibleRuta.litros || 300)).toFixed(2));
+  const optCosteDesvio = Number(optDesg.coste_desvio_total_eur ?? Math.max(0, Number(opt.coste_neto) - optTotalSinDesvio));
+  const tramos2h = res.modoIntervalo ? (res.porTramo2h || []) : [];
+  const alternativas = (res.ranking || []).slice(1, 9);
+  const etiquetaCriterio = res.criterio === 'precio' ? 'por precio €/L' : 'por ahorro real';
+  const minVentana = Math.round(Number(res.cadaHoras || parametrosCombustibleRuta.cadaHoras || 2) * 30);
+  const txtVentana = minVentana >= 60 && minVentana % 60 === 0 ? `±${minVentana / 60} h` : `±${minVentana} min`;
+  const tagPasoOpt = opt.eta_paso_iso
+    ? ` · Paso ${formatearHoraLocalYUtc(opt.eta_paso_iso).slice(0, 5)}${opt.abierta_al_pasar === true ? ' (🟢 abierta)' : opt.abierta_al_pasar === false ? ' (🔴 cerrada)' : ''}`
+    : '';
+  return `
+    <div class="fuel-opt-box">
+      <div class="fuel-opt-head">
+        <strong>⭐ ${esc(opt.rotulo)}</strong>
+        <span class="pill VERDE">Más barata absoluta · Ahorro ${Number(res.resumen?.ahorroVsPeorEur || 0).toFixed(2)} €</span>
+      </div>
+      <div style="font-size:11.3px;color:#cbd5e1;">${esc(opt.localidad || opt.direccion || '')}${opt.provincia ? ` (${esc(opt.provincia)})` : ''} · km ${Math.round(Number(opt.km_ruta_aprox || 0))}${tagPasoOpt}</div>
+      <div class="fuel-opt-metrics">
+        <div class="fuel-opt-kv"><span>Precio real</span><strong>${Number(opt.precio_gasoleo_a).toFixed(3)} €/L</strong></div>
+        <div class="fuel-opt-kv"><span>Precio total (${optDesg.litros_repostaje || parametrosCombustibleRuta.litros} L)</span><strong>${optTotalSinDesvio.toFixed(2)} €</strong></div>
+        <div class="fuel-opt-kv"><span>Precio neto total</span><strong style="color:#4ade80;">${Number(opt.coste_neto).toFixed(2)} €</strong></div>
+        <div class="fuel-opt-kv"><span>Desvío (km × consumo)</span><strong>${Number(opt.desvio_km || 0).toFixed(1)} km (+${optCosteDesvio.toFixed(2)} €)</strong></div>
+      </div>
+      <div class="btn-row" style="margin-top:4px;gap:5px;">
+        <button type="button" class="btn sm" data-ver-estacion-idx="0" style="flex:1;">Ver HUD</button>
+        <button type="button" class="btn sm" data-anadir-parada-optima="1" style="flex:1;" title="Añadir esta estación como parada intermedia y recalcular trazado OSRM">+ Parada</button>
+        <button type="button" class="btn sm green" data-registrar-repostaje-idx="0" style="flex:1;">Repostar</button>
+      </div>
+    </div>
+    ${
+      tramos2h.length > 0
+        ? `<div style="font-size:11px;font-weight:700;color:#7dd3fc;text-transform:uppercase;letter-spacing:0.3px;margin:8px 0 4px 0;">Más económica cada ${res.cadaHoras || parametrosCombustibleRuta.cadaHoras} h (ventana ${txtVentana} · ${etiquetaCriterio})</div>
+          <div class="fuel-alt-list">
+            ${tramos2h
+              .map((t, i) => {
+                const td = t.estacion.desglose_coste || {};
+                const totalTramo =
+                  td.coste_repostaje_eur != null
+                    ? Number(td.coste_repostaje_eur)
+                    : Number((Number(t.estacion.precio_gasoleo_a) * Number(parametrosCombustibleRuta.litros || 300)).toFixed(2));
+                const desvioTramo = Number(td.coste_desvio_total_eur ?? Math.max(0, Number(t.estacion.coste_neto) - totalTramo));
+                const pasoT = t.estacion.eta_paso_iso ? ` · Paso ${formatearHoraLocalYUtc(t.estacion.eta_paso_iso).slice(0, 5)}` : '';
+                return `<div class="fuel-alt-item" data-ver-tramo-idx="${i}" title="Pulsa para hacer zoom y ver HUD en el mapa">
+                <div>
+                  <strong>⛽ ${t.horas}h · ${esc(t.estacion.rotulo)}</strong>
+                  <div style="font-size:10.6px;color:#94a3b8;">${esc(t.iconoClima)} ${t.tempClima != null ? `${Number(t.tempClima).toFixed(1)}°C · ` : ''}${esc(t.estacion.localidad || '')} · km ${t.kmEstacion ?? t.kmObjetivo}${pasoT}</div>
+                  <div style="font-size:10.4px;color:#94a3b8;">Total: <strong>${totalTramo.toFixed(2)} €</strong> · Desvío ${Number(t.estacion.desvio_km || 0).toFixed(1)} km (+${desvioTramo.toFixed(2)} €)</div>
+                </div>
+                <div style="display:flex;align-items:center;gap:4px;white-space:nowrap;">
+                  <div style="text-align:right;">
+                    <strong>${Number(t.estacion.precio_gasoleo_a).toFixed(3)} €/L</strong>
+                    <div style="font-size:10.8px;color:#4ade80;" title="Precio neto total incluyendo desvío">Neto ${Number(t.estacion.coste_neto).toFixed(2)} €</div>
+                  </div>
+                  <button type="button" class="btn sm" data-anadir-parada-tramo-idx="${i}" title="Añadir como parada intermedia en la ruta" style="padding:3px 6px;">📍</button>
+                  <button type="button" class="btn sm green" data-registrar-tramo-idx="${i}" title="Registrar repostaje en esta estación" style="padding:3px 6px;">+</button>
+                </div>
+              </div>`;
+              })
+              .join('')}
+          </div>`
+        : alternativas.length > 0
+          ? `<div style="font-size:11px;font-weight:700;color:#7dd3fc;text-transform:uppercase;letter-spacing:0.3px;margin:8px 0 4px 0;">Otras más económicas en el corredor (${(res.ranking || []).length} coinciden · ${etiquetaCriterio})</div>
+            <div class="fuel-alt-list">
+              ${alternativas
+                .map((a, i) => {
+                  const ad = a.desglose_coste || {};
+                  const totAlt =
+                    ad.coste_repostaje_eur != null
+                      ? Number(ad.coste_repostaje_eur)
+                      : Number((Number(a.precio_gasoleo_a) * Number(parametrosCombustibleRuta.litros || 300)).toFixed(2));
+                  const desvAlt = Number(ad.coste_desvio_total_eur ?? Math.max(0, Number(a.coste_neto) - totAlt));
+                  const pasoAlt = a.eta_paso_iso ? ` · Paso ${formatearHoraLocalYUtc(a.eta_paso_iso).slice(0, 5)}` : '';
+                  return `<div class="fuel-alt-item" data-ver-estacion-idx="${i + 1}" title="Pulsa para ver en mapa">
+                  <div>
+                    <strong>#${i + 2} ${esc(a.rotulo)}</strong>
+                    <div style="font-size:10.6px;color:#94a3b8;">${esc(a.localidad || '')} · km ${Math.round(Number(a.km_ruta_aprox || 0))}${pasoAlt}</div>
+                    <div style="font-size:10.4px;color:#94a3b8;">Total: <strong>${totAlt.toFixed(2)} €</strong> · Desvío ${Number(a.desvio_km || 0).toFixed(1)} km (+${desvAlt.toFixed(2)} €)</div>
+                  </div>
+                  <div style="display:flex;align-items:center;gap:4px;white-space:nowrap;">
+                    <div style="text-align:right;">
+                      <strong>${Number(a.precio_gasoleo_a).toFixed(3)} €/L</strong>
+                      <div style="font-size:10.8px;color:#4ade80;">Neto ${Number(a.coste_neto).toFixed(2)} €</div>
+                    </div>
+                    <button type="button" class="btn sm" data-anadir-parada-rank-idx="${i + 1}" title="Añadir como parada intermedia en la ruta" style="padding:3px 6px;">📍</button>
+                    <button type="button" class="btn sm green" data-registrar-repostaje-idx="${i + 1}" title="Registrar repostaje en esta estación" style="padding:3px 6px;">+</button>
+                  </div>
+                </div>`;
+                })
+                .join('')}
+            </div>`
+          : ''
+    }
+  `;
+}
+
+// =====================================================================
+// VISTA SPRINT 4: COMBUSTIBLE MITECO, REPOSTAJES (CRUD 05) Y CONSUMOS
+// =====================================================================
+async function renderVistaCombustible(cont) {
+  const esAdmin = sesionActual?.rol === 'ROL_ADMIN';
+  const [vehiculos, rutas, estaciones, ticketsTodos, auditoria, discrepancias] = await Promise.all([
+    listarVehiculos(db, { soloActivos: true }),
+    listarRutas(db),
+    listarEstacionesServicio(db, { limite: 40 }),
+    listarRepostajes(db, esAdmin ? {} : { id_usuario: sesionActual.id_usuario }),
+    generarAuditoriaHistoricaConsumos(db, esAdmin ? {} : { id_usuario: sesionActual.id_usuario }),
+    auditarDiscrepanciasFlota(db),
+  ]);
+
+  const ticketsFiltrados =
+    filtroVehiculoCombustible === 'TODOS'
+      ? ticketsTodos
+      : ticketsTodos.filter((t) => String(t.id_vehiculo) === String(filtroVehiculoCombustible));
+
+  const pre = formRepostajePrefill || {};
+  const vehDefecto =
+    vehiculos.find((v) => String(v.id_vehiculo) === String(pre.id_vehiculo)) || vehiculos[0] || null;
+  const litrosDef = pre.litros || 300;
+  const precioDef = pre.precio_litro || estaciones[0]?.precio_gasoleo_a || 1.449;
+  const importeDef = (Number(litrosDef) * Number(precioDef)).toFixed(2);
+  const odoDef = vehDefecto ? Math.round(Number(vehDefecto.km_actuales || 0) + 500) : 100000;
+
+  const badgeDiscrep = (nivel) => {
+    if (nivel === 'ALERTA_CRITICA') return 'ROJO';
+    if (nivel === 'AVISO_SOBRECONSUMO') return 'AMARILLO';
+    if (nivel === 'ANOMALIA_SUBCONSUMO') return 'INFO';
+    return 'VERDE';
+  };
+
+  cont.innerHTML = `
+    <div class="kpi-grid" style="grid-template-columns: repeat(5, 1fr); margin-bottom: 14px;">
+      <div class="kpi-card"><div class="kpi-val">${auditoria.resumen_global.total_tickets}</div><div class="kpi-lbl">Tickets registrados</div></div>
+      <div class="kpi-card"><div class="kpi-val" style="color:#38bdf8;">${auditoria.resumen_global.total_litros.toLocaleString('es-ES')} L</div><div class="kpi-lbl">Litros repostados</div></div>
+      <div class="kpi-card green"><div class="kpi-val" style="color:#4ade80;">${auditoria.resumen_global.total_importe_eur.toLocaleString('es-ES')} €</div><div class="kpi-lbl">Importe total</div></div>
+      <div class="kpi-card"><div class="kpi-val">${auditoria.resumen_global.precio_medio_ponderado_eur_l.toFixed(3)} €</div><div class="kpi-lbl">Precio medio €/L</div></div>
+      <div class="kpi-card ${discrepancias.criticos > 0 ? 'red' : 'amber'}"><div class="kpi-val" style="color:${discrepancias.criticos > 0 ? '#fca5a5' : '#fbbf24'};">${discrepancias.con_discrepancia}</div><div class="kpi-lbl">Alertas consumo (${discrepancias.criticos} críticas)</div></div>
+    </div>
+
+    <div class="grid-60-40" style="margin-bottom: 14px;">
+      <div class="card">
+        <h3><span>Registrar Ticket de Repostaje (CRUD 05)</span><span class="pill INFO">Auditado RBAC</span></h3>
+        ${pre.estacion_rotulo ? `<div class="alert ok" style="margin-top:0;">Estación precargada desde el optimizador MITECO: <strong>${esc(pre.estacion_rotulo)}</strong> (${Number(pre.precio_litro).toFixed(3)} €/L).</div>` : ''}
+        <form id="form-repostaje">
+          <div class="form-grid">
+            <div class="field">
+              <label for="rep-vehiculo">Vehículo</label>
+              <select id="rep-vehiculo" required>
+                ${vehiculos
+                  .map(
+                    (v) => `<option value="${v.id_vehiculo}" data-km="${Number(v.km_actuales || 0)}" ${vehDefecto && v.id_vehiculo === vehDefecto.id_vehiculo ? 'selected' : ''}>${esc(v.matricula)} — ${esc(v.marca)} (${Number(v.consumo_medio).toFixed(1)} L/100)</option>`
+                  )
+                  .join('')}
+              </select>
+            </div>
+            <div class="field">
+              <label for="rep-estacion">Estación MITECO (opcional)</label>
+              <select id="rep-estacion">
+                <option value="">— Otra / manual —</option>
+                ${estaciones
+                  .map(
+                    (e) => `<option value="${e.id_estacion}" data-precio="${e.precio_gasoleo_a}" ${String(pre.id_estacion) === String(e.id_estacion) ? 'selected' : ''}>${esc(e.rotulo)} · ${Number(e.precio_gasoleo_a).toFixed(3)} €/L (${esc(e.localidad || e.provincia || '')})</option>`
+                  )
+                  .join('')}
+              </select>
+            </div>
+            <div class="field">
+              <label for="rep-ruta">Ruta vinculada (opcional)</label>
+              <select id="rep-ruta">
+                <option value="">— Sin ruta específica —</option>
+                ${rutas
+                  .map(
+                    (r) => `<option value="${r.id_ruta}" ${String(pre.id_ruta) === String(r.id_ruta) ? 'selected' : ''}>${esc(r.nombre_ruta)} (${Number(r.distancia_km).toFixed(0)} km)</option>`
+                  )
+                  .join('')}
+              </select>
+            </div>
+            <div class="field">
+              <label for="rep-ticket">Nº Ticket / Factura</label>
+              <input id="rep-ticket" type="text" placeholder="TK-2026-4201" value="TK-${new Date().getFullYear()}-${String(ticketsTodos.length + 4101)}" />
+            </div>
+            <div class="field">
+              <label for="rep-litros">Litros repostados (L)</label>
+              <input id="rep-litros" type="number" min="1" max="1500" step="0.5" value="${litrosDef}" required />
+            </div>
+            <div class="field">
+              <label for="rep-precio">Precio por litro (€/L)</label>
+              <input id="rep-precio" type="number" min="0.5" max="4" step="0.001" value="${Number(precioDef).toFixed(3)}" required />
+            </div>
+            <div class="field">
+              <label for="rep-odometro">Lectura de odómetro (km)</label>
+              <input id="rep-odometro" type="number" min="0" step="1" value="${odoDef}" required />
+            </div>
+            <div class="field">
+              <label for="rep-foto">Foto del ticket (opcional)</label>
+              <input id="rep-foto" type="file" accept="image/*" />
+              <div id="rep-foto-preview"></div>
+            </div>
+          </div>
+
+          <div class="fuel-live-total">
+            <span style="font-size:12.5px;color:#cbd5e1;">Importe total calculado automáticamente</span>
+            <strong id="rep-importe-live">${importeDef} €</strong>
+          </div>
+
+          <button type="submit" class="btn primary" style="width:100%;">Guardar ticket de repostaje</button>
+          <div id="rep-feedback"></div>
+        </form>
+      </div>
+
+      <div class="card">
+        <h3><span>Discrepancias vs Ficha Técnica (L/100 km)</span><span class="pill ${discrepancias.criticos > 0 ? 'ROJO' : 'VERDE'}">TTTRUCKS-96</span></h3>
+        <div class="discrep-list">
+          ${discrepancias.resultados
+            .filter((r) => r.total_tickets > 0)
+            .slice(0, 6)
+            .map((r) => {
+              const ev = r.evaluacion_global;
+              const pctBarra = ev.consumo_real_l100km
+                ? Math.min(100, Math.round((ev.consumo_real_l100km / 45) * 100))
+                : 0;
+              return `<div class="discrep-card ${esc(ev.nivel)}">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+                  <strong>${esc(r.matricula)}</strong>
+                  <span class="pill ${badgeDiscrep(ev.nivel)}">${esc(ev.nivel)}</span>
+                </div>
+                <div style="font-size:11.6px;color:#cbd5e1;margin-top:3px;">
+                  Real: <strong>${ev.consumo_real_l100km != null ? `${ev.consumo_real_l100km} L/100 km` : 'Sin tramos'}</strong>
+                  · Ficha: <strong>${r.consumo_ficha_l100km} L/100 km</strong>
+                  ${ev.desviacion_pct != null ? ` · Desv.: <strong>${ev.desviacion_pct >= 0 ? '+' : ''}${ev.desviacion_pct}%</strong>` : ''}
+                </div>
+                <div class="discrep-bar"><div class="discrep-fill" style="width:${pctBarra}%;"></div></div>
+                <div style="font-size:11px;color:#94a3b8;">${esc(ev.mensaje)}</div>
+              </div>`;
+            })
+            .join('') || '<div class="alert" style="margin:0;">Registra al menos 2 tickets en un vehículo para analizar su consumo real.</div>'}
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>
+        <span>Auditoría Histórica de Consumos y Tickets</span>
+        <span class="pill INFO">${esAdmin ? 'Vista Global Flota' : 'Mis Repostajes'}</span>
+      </h3>
+
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px;">
+        <div class="tabs-inline" style="margin:0;">
+          <button type="button" class="btn sm ${subTabCombustible === 'tickets' ? 'active-tab' : ''}" data-subtab-comb="tickets">Tickets (${ticketsFiltrados.length})</button>
+          <button type="button" class="btn sm ${subTabCombustible === 'vehiculos' ? 'active-tab' : ''}" data-subtab-comb="vehiculos">Por Vehículo (${auditoria.por_vehiculo.length})</button>
+          <button type="button" class="btn sm ${subTabCombustible === 'conductores' ? 'active-tab' : ''}" data-subtab-comb="conductores">Por Conductor (${auditoria.por_conductor.length})</button>
+          <button type="button" class="btn sm ${subTabCombustible === 'rutas' ? 'active-tab' : ''}" data-subtab-comb="rutas">Por Ruta (${auditoria.por_ruta.length})</button>
+        </div>
+        ${
+          subTabCombustible === 'tickets'
+            ? `<select id="filtro-comb-vehiculo" style="background:#0c1526;border:1px solid rgba(148,163,184,0.3);border-radius:7px;color:#f8fafc;padding:5px 9px;font-size:12px;">
+                <option value="TODOS" ${filtroVehiculoCombustible === 'TODOS' ? 'selected' : ''}>Todos los vehículos</option>
+                ${vehiculos
+                  .map(
+                    (v) => `<option value="${v.id_vehiculo}" ${String(filtroVehiculoCombustible) === String(v.id_vehiculo) ? 'selected' : ''}>${esc(v.matricula)} — ${esc(v.marca)}</option>`
+                  )
+                  .join('')}
+              </select>`
+            : ''
+        }
+      </div>
+
+      <div class="table-wrap">
+        ${
+          subTabCombustible === 'tickets'
+            ? `<table class="tbl">
+                <thead><tr><th>Fecha / Hora</th><th>Ticket</th><th>Vehículo</th><th>Conductor</th><th>Estación</th><th>Litros</th><th>€/L</th><th>Importe</th><th>Odómetro</th><th>Foto</th>${esAdmin ? '<th></th>' : ''}</tr></thead>
+                <tbody>
+                  ${ticketsFiltrados
+                    .map(
+                      (t) => `<tr>
+                      <td style="white-space:nowrap;"><code>${esc(formatearFechaHoraLocalYUtc(t.fecha_hora))}</code></td>
+                      <td><code>${esc(t.num_ticket || `#${t.id_repostaje}`)}</code></td>
+                      <td><strong>${esc(t.vehiculo_matricula || `#${t.id_vehiculo}`)}</strong></td>
+                      <td>${esc(`${t.conductor_nombre || ''} ${t.conductor_apellidos || ''}`.trim() || '—')}</td>
+                      <td>${esc(t.estacion_rotulo || 'Manual')}</td>
+                      <td>${Number(t.litros).toFixed(1)} L</td>
+                      <td>${Number(t.precio_litro).toFixed(3)} €</td>
+                      <td><strong style="color:#4ade80;">${Number(t.importe_total).toFixed(2)} €</strong></td>
+                      <td>${Number(t.odometro_km).toLocaleString('es-ES')} km</td>
+                      <td>${t.foto_ticket ? `<button type="button" class="btn sm" data-ver-foto-ticket="${t.id_repostaje}">📷 Ver</button>` : '<span style="color:#64748b;">—</span>'}</td>
+                      ${esAdmin ? `<td><button type="button" class="btn sm danger" data-anular-ticket="${t.id_repostaje}">Anular</button></td>` : ''}
+                    </tr>`
+                    )
+                    .join('') || '<tr><td colspan="11">Sin tickets registrados.</td></tr>'}
+                </tbody>
+              </table>`
+            : subTabCombustible === 'vehiculos'
+              ? `<table class="tbl">
+                  <thead><tr><th>Vehículo</th><th>Tickets</th><th>Total Litros</th><th>Importe Total</th><th>€/L Ponderado</th><th>Km Odómetro</th><th>Ficha L/100</th></tr></thead>
+                  <tbody>
+                    ${auditoria.por_vehiculo
+                      .map(
+                        (v) => `<tr>
+                        <td><strong>${esc(v.matricula)}</strong> · ${esc(v.marca)} ${esc(v.modelo)}</td>
+                        <td>${v.total_tickets}</td>
+                        <td>${v.total_litros.toFixed(1)} L</td>
+                        <td><strong>${v.total_importe_eur.toFixed(2)} €</strong></td>
+                        <td>${v.precio_medio_ponderado_eur_l.toFixed(3)} €/L</td>
+                        <td>${v.km_recorridos_odometro.toLocaleString('es-ES')} km</td>
+                        <td>${v.consumo_ficha_l100km} L/100</td>
+                      </tr>`
+                      )
+                      .join('') || '<tr><td colspan="7">Sin datos de vehículos.</td></tr>'}
+                  </tbody>
+                </table>`
+              : subTabCombustible === 'conductores'
+                ? `<table class="tbl">
+                    <thead><tr><th>Conductor</th><th>Tickets</th><th>Vehículos</th><th>Total Litros</th><th>Importe Total</th><th>€/L Ponderado</th></tr></thead>
+                    <tbody>
+                      ${auditoria.por_conductor
+                        .map(
+                          (c) => `<tr>
+                          <td><strong>${esc(c.nombre_completo)}</strong></td>
+                          <td>${c.total_tickets}</td>
+                          <td>${c.vehiculos_distintos}</td>
+                          <td>${c.total_litros.toFixed(1)} L</td>
+                          <td><strong>${c.total_importe_eur.toFixed(2)} €</strong></td>
+                          <td>${c.precio_medio_ponderado_eur_l.toFixed(3)} €/L</td>
+                        </tr>`
+                        )
+                        .join('') || '<tr><td colspan="6">Sin datos de conductores.</td></tr>'}
+                    </tbody>
+                  </table>`
+                : `<table class="tbl">
+                    <thead><tr><th>Ruta</th><th>Distancia</th><th>Tickets</th><th>Litros</th><th>Importe</th><th>Consumo Est.</th><th>Coste/km</th></tr></thead>
+                    <tbody>
+                      ${auditoria.por_ruta
+                        .map(
+                          (r) => `<tr>
+                          <td><strong>${esc(r.nombre_ruta)}</strong></td>
+                          <td>${r.distancia_km} km</td>
+                          <td>${r.total_tickets}</td>
+                          <td>${r.total_litros.toFixed(1)} L</td>
+                          <td><strong>${r.total_importe_eur.toFixed(2)} €</strong></td>
+                          <td>${r.consumo_estimado_ruta_l100km != null ? `${r.consumo_estimado_ruta_l100km} L/100` : '—'}</td>
+                          <td>${r.coste_por_km_eur != null ? `${r.coste_por_km_eur} €/km` : '—'}</td>
+                        </tr>`
+                        )
+                        .join('') || '<tr><td colspan="7">Sin repostajes vinculados a rutas.</td></tr>'}
+                    </tbody>
+                  </table>`
+        }
+      </div>
+    </div>
+  `;
+
+  // Limpiar prefill tras renderizar
+  formRepostajePrefill = null;
+
+  // Cálculo en vivo del importe total y autocompletado por estación/vehículo
+  const inpLitros = document.getElementById('rep-litros');
+  const inpPrecio = document.getElementById('rep-precio');
+  const lblImporte = document.getElementById('rep-importe-live');
+  const actualizarImporteLive = () => {
+    const l = Number(inpLitros?.value || 0);
+    const p = Number(inpPrecio?.value || 0);
+    if (lblImporte) {
+      lblImporte.textContent = l > 0 && p > 0 ? `${calcularImporteRepostaje(l, p).toFixed(2)} €` : '0.00 €';
+    }
+  };
+  inpLitros?.addEventListener('input', actualizarImporteLive);
+  inpPrecio?.addEventListener('input', actualizarImporteLive);
+
+  document.getElementById('rep-estacion')?.addEventListener('change', (ev) => {
+    const opt = ev.target.selectedOptions?.[0];
+    const p = Number(opt?.dataset?.precio);
+    if (Number.isFinite(p) && p > 0 && inpPrecio) {
+      inpPrecio.value = p.toFixed(3);
+      actualizarImporteLive();
+    }
+  });
+
+  document.getElementById('rep-vehiculo')?.addEventListener('change', (ev) => {
+    const opt = ev.target.selectedOptions?.[0];
+    const km = Number(opt?.dataset?.km);
+    const inpOdo = document.getElementById('rep-odometro');
+    if (Number.isFinite(km) && inpOdo) {
+      inpOdo.value = Math.round(km + 500);
+    }
+  });
+
+  // Adjuntar y comprimir foto del ticket de repostaje
+  fotoTicketBorradorDataUrl = null;
+  document.getElementById('rep-foto')?.addEventListener('change', async (ev) => {
+    const file = ev.target.files?.[0];
+    const prevBox = document.getElementById('rep-foto-preview');
+    if (!file) {
+      fotoTicketBorradorDataUrl = null;
+      if (prevBox) prevBox.innerHTML = '';
+      return;
+    }
+    try {
+      fotoTicketBorradorDataUrl = await comprimirImagenADataUrl(file, 900, 0.72);
+      if (prevBox) {
+        prevBox.innerHTML = `<div class="ticket-upload-preview"><img src="${fotoTicketBorradorDataUrl}" alt="Vista previa ticket" /><span>Foto lista (${Math.round((fotoTicketBorradorDataUrl.length * 3) / 4 / 1024)} KB)</span></div>`;
+      }
+    } catch {
+      fotoTicketBorradorDataUrl = null;
+      if (prevBox) prevBox.innerHTML = '<span style="color:#fca5a5;font-size:11px;">No se pudo procesar la imagen.</span>';
+    }
+  });
+
+  document.getElementById('form-repostaje')?.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const fb = document.getElementById('rep-feedback');
+    try {
+      const creado = await crearRepostajeAuditado(db, sesionActual, {
+        id_vehiculo: Number(document.getElementById('rep-vehiculo').value),
+        id_usuario: sesionActual.id_usuario,
+        id_estacion: document.getElementById('rep-estacion').value ? Number(document.getElementById('rep-estacion').value) : null,
+        id_ruta: document.getElementById('rep-ruta').value ? Number(document.getElementById('rep-ruta').value) : null,
+        litros: Number(inpLitros.value),
+        precio_litro: Number(inpPrecio.value),
+        odometro_km: Number(document.getElementById('rep-odometro').value),
+        num_ticket: document.getElementById('rep-ticket').value.trim() || null,
+        foto_ticket: fotoTicketBorradorDataUrl,
+      });
+      fotoTicketBorradorDataUrl = null;
+      await renderVistaCombustible(cont);
+      actualizarCentroAlertas();
+      const fbPost = document.getElementById('rep-feedback');
+      if (fbPost) {
+        fbPost.innerHTML = `<div class="alert ok">Ticket <strong>${esc(creado.num_ticket || `#${creado.id_repostaje}`)}</strong> guardado (${Number(creado.importe_total).toFixed(2)} €) y auditado en <code>log_auditoria</code>.</div>`;
+      }
+    } catch (err) {
+      if (fb) fb.innerHTML = `<div class="alert err">${esc(err.message)}</div>`;
+    }
+  });
+
+  cont.querySelectorAll('[data-ver-foto-ticket]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const idRep = Number(btn.dataset.verFotoTicket);
+      const tk = ticketsTodos.find((t) => Number(t.id_repostaje) === idRep);
+      if (tk?.foto_ticket) {
+        abrirModalApp(
+          `Foto del Ticket ${tk.num_ticket || `#${tk.id_repostaje}`}`,
+          `<div style="font-size:12px;color:#94a3b8;margin-bottom:8px;">${esc(tk.vehiculo_matricula || '')} · ${Number(tk.litros).toFixed(1)} L · <strong>${Number(tk.importe_total).toFixed(2)} €</strong></div>
+           <img class="ticket-img-preview" src="${tk.foto_ticket}" alt="Foto del ticket de repostaje" />`
+        );
+      }
+    });
+  });
+
+  cont.querySelectorAll('[data-subtab-comb]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      subTabCombustible = btn.dataset.subtabComb;
+      await renderVistaCombustible(cont);
+    });
+  });
+
+  document.getElementById('filtro-comb-vehiculo')?.addEventListener('change', async (ev) => {
+    filtroVehiculoCombustible = ev.target.value;
+    await renderVistaCombustible(cont);
+  });
+
+  cont.querySelectorAll('[data-anular-ticket]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      try {
+        await anularRepostajeAuditado(db, sesionActual, Number(btn.dataset.anularTicket));
+        await renderVistaCombustible(cont);
+      } catch (err) {
+        alert(err.message);
+      }
+    });
+  });
+}
+
 let filtroViajes = {
   idConductor: 'TODOS',
   plataforma: 'TODAS',
@@ -4067,6 +5503,568 @@ async function renderVistaAdmin(cont) {
       await bajaLogicaUsuario(db, Number(b.dataset.bajaU));
       await renderVistaAdmin(cont);
     });
+  });
+}
+
+// =====================================================================
+// UTILIDADES OPCIÓN 1 Y OPCIÓN 2 (FILTROS OSM, AUTOCOMPLETADO CP,
+// MODAL QR / TICKETS, CENTRO DE ALERTAS UNIFICADO Y MODO CABINA)
+// =====================================================================
+
+function estacionEs24h(est) {
+  const h = String(est?.horario || '');
+  return /24\s*h|24\/7|00:00\s*-\s*24:00|l-d:\s*24/i.test(h);
+}
+
+/**
+ * Evalúa si una estación de servicio con horario MITECO / OSM (ej. "L-D: 06:00-22:00",
+ * "L-V: 24H; S-D: 07:00-22:00", "24/7", "Mo-Fr 07:00-21:00") estará abierta en `fechaDate`.
+ */
+function estaAbiertaEnFecha(horarioRaw, fechaDate) {
+  const txt = String(horarioRaw || '').trim();
+  if (!txt || !(fechaDate instanceof Date) || Number.isNaN(fechaDate.getTime())) return null;
+  if (/^\s*(24\s*\/?\s*7|l\s*-\s*d\s*:?\s*24\s*h?|00:00\s*-\s*24:00|24\s*h)\s*$/i.test(txt)) {
+    return true;
+  }
+
+  // Día de la semana: L=1, M=2, X=3, J=4, V=5, S=6, D=7
+  const dowJs = fechaDate.getDay(); // 0=Dom .. 6=Sab
+  const dow = dowJs === 0 ? 7 : dowJs;
+  const minDia = fechaDate.getHours() * 60 + fechaDate.getMinutes();
+
+  const mapDia = {
+    l: 1, lu: 1, lun: 1, mo: 1, mon: 1,
+    m: 2, ma: 2, mar: 2, tu: 2, tue: 2,
+    x: 3, mi: 3, mie: 3, we: 3, wed: 3,
+    j: 4, ju: 4, jue: 4, th: 4, thu: 4,
+    v: 5, vi: 5, vie: 5, fr: 5, fri: 5,
+    s: 6, sa: 6, sab: 6,
+    d: 7, do: 7, dom: 7, su: 7, sun: 7,
+  };
+
+  const diaEnEspecificacion = (spec) => {
+    const limpio = spec.toLowerCase().replace(/[^a-z,-]/g, '');
+    if (!limpio) return true;
+    const partes = limpio.split(',').filter(Boolean);
+    for (const p of partes) {
+      if (p.includes('-')) {
+        const [a, b] = p.split('-');
+        const da = mapDia[a];
+        const db = mapDia[b];
+        if (!da || !db) continue;
+        if (da <= db ? dow >= da && dow <= db : dow >= da || dow <= db) return true;
+      } else if (mapDia[p] === dow) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const segmentos = txt.split(';').map((s) => s.trim()).filter(Boolean);
+  let evaluado = false;
+
+  for (const seg of segmentos) {
+    // Extraer prefijo de días si existe (ej. "L-V:", "S-D:", "L-S", "Mo-Fr")
+    const mPref = /^([a-zA-Z,\-\s]+?)(?::|\s+(?=\d{1,2}:\d{2}|24))/i.exec(seg);
+    const diasSpec = mPref ? mPref[1].trim() : '';
+    const horasSpec = mPref ? seg.slice(mPref[0].length).trim() : seg;
+
+    if (diasSpec && !diaEnEspecificacion(diasSpec)) continue;
+    evaluado = true;
+
+    if (/24\s*h|24\/7|00:00\s*-\s*24:00/i.test(horasSpec)) return true;
+    if (/cerrad|off|closed/i.test(horasSpec)) return false;
+
+    const rangos = [...horasSpec.matchAll(/(\d{1,2}):(\d{2})\s*[-–]\s*(\d{1,2}):(\d{2})/g)];
+    for (const m of rangos) {
+      const ini = Number(m[1]) * 60 + Number(m[2]);
+      let fin = Number(m[3]) * 60 + Number(m[4]);
+      if (fin === 0 && ini === 0) return true;
+      if (fin === 0) fin = 24 * 60;
+      if (fin >= ini) {
+        if (minDia >= ini && minDia <= fin) return true;
+      } else {
+        // Horario nocturno que cruza medianoche (ej. 22:00-06:00)
+        if (minDia >= ini || minDia <= fin) return true;
+      }
+    }
+  }
+
+  return evaluado ? false : null;
+}
+
+/**
+ * Calcula para cada estación del corredor su hora estimada de paso (`eta_paso_iso`)
+ * contando la hora real de salida de la ruta y las pausas obligatorias de tacógrafo,
+ * y determina si estará abierta al pasar (`abierta_al_pasar`).
+ */
+function enriquecerEtasEstacionesEnRuta(estaciones = [], analisis = null, longitudPoliKm = 0) {
+  if (!Array.isArray(estaciones) || estaciones.length === 0) return;
+  const salidaIso = analisis?.fechaSalida || analisis?.hitos?.[0]?.eta_estimada || new Date().toISOString();
+  const salidaMs = new Date(salidaIso).getTime();
+  const durSeg = Math.max(0, Number(analisis?.osrm?.duracion_segundos || analisis?.tortuosity?.duracion_segundos || 0));
+  const distKm = Math.max(1, Number(longitudPoliKm || analisis?.osrm?.distancia_km || analisis?.tortuosity?.distancia_km || 1));
+
+  const plan =
+    durSeg > 0
+      ? planificarTacografoRuta({
+          duracionConduccionSegundos: durSeg,
+          fechaSalida: salidaIso,
+          hitos: analisis?.hitos || [],
+        })
+      : null;
+
+  for (const est of estaciones) {
+    const kmE = Math.max(0, Math.min(distKm, Number(est.km_ruta_aprox || 0)));
+    const segCond = durSeg > 0 ? Math.round((kmE / distKm) * durSeg) : 0;
+    const etaIso = calcularInstanteConTacografo(plan, segCond, salidaMs);
+    est.eta_paso_iso = etaIso;
+    const estHorario = estaAbiertaEnFecha(est.horario, new Date(etaIso));
+    est.abierta_al_pasar = estHorario !== null ? estHorario : estacionEs24h(est) ? true : null;
+  }
+}
+
+/**
+ * Filtra estaciones YA seleccionadas dentro del corredor vial real OSRM
+ * por disponibilidad (abiertas ahora / abierta al pasar / 24h) y servicios OSM.
+ */
+function filtrarEstacionesPorServicios(estaciones = [], filtros = {}) {
+  return (estaciones || []).filter((est) => {
+    if (filtros.abiertasAhora) {
+      const abierta = est.abierta_ahora === true || estacionEs24h(est);
+      if (!abierta) return false;
+    }
+    if (filtros.abiertaAlPasar) {
+      if (est.abierta_al_pasar !== true) return false;
+    }
+    if (filtros.solo24h && !estacionEs24h(est)) return false;
+    const srv = est.servicios || {};
+    if (filtros.toilets && !srv.toilets) return false;
+    if (filtros.cafe && !srv.cafe) return false;
+    if (filtros.shop && !srv.shop) return false;
+    if (filtros.carWash && !srv.carWash) return false;
+    if (filtros.air && !srv.air) return false;
+    return true;
+  });
+}
+
+function vincularAutocompletadoCP(inputId, onSelect) {
+  const inp = document.getElementById(inputId);
+  const list = document.getElementById(`ac-${inputId}`);
+  if (!inp || !list) return;
+
+  let idxSel = -1;
+  let resultadosActuales = [];
+
+  const cerrar = () => {
+    list.classList.add('hidden');
+    idxSel = -1;
+  };
+
+  const renderLista = (q) => {
+    resultadosActuales = buscadorCP.buscar(q, 8);
+    if (!resultadosActuales.length) {
+      cerrar();
+      return;
+    }
+    list.innerHTML = resultadosActuales
+      .map(
+        (r, i) => `<div class="cp-ac-item ${i === idxSel ? 'active' : ''}" data-ac-idx="${i}">
+          <span><strong>${esc(r.cp)}</strong> · ${esc(r.poblacion)}</span>
+          <small>${esc(r.provincia || '')}</small>
+        </div>`
+      )
+      .join('');
+    list.classList.remove('hidden');
+  };
+
+  const elegir = (i) => {
+    const r = resultadosActuales[i];
+    if (!r) return;
+    inp.value = `${r.cp} ${r.poblacion}`;
+    cerrar();
+    if (typeof onSelect === 'function') onSelect(r);
+  };
+
+  inp.addEventListener('input', () => {
+    idxSel = -1;
+    renderLista(inp.value);
+  });
+  inp.addEventListener('focus', () => renderLista(inp.value));
+  inp.addEventListener('blur', () => setTimeout(cerrar, 160));
+  inp.addEventListener('keydown', (e) => {
+    if (list.classList.contains('hidden')) return;
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      idxSel = (idxSel + 1) % resultadosActuales.length;
+      renderLista(inp.value);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      idxSel = (idxSel - 1 + resultadosActuales.length) % resultadosActuales.length;
+      renderLista(inp.value);
+    } else if (e.key === 'Enter' && idxSel >= 0) {
+      e.preventDefault();
+      elegir(idxSel);
+    } else if (e.key === 'Escape') {
+      cerrar();
+    }
+  });
+
+  list.addEventListener('mousedown', (e) => {
+    const item = e.target.closest('[data-ac-idx]');
+    if (!item) return;
+    e.preventDefault();
+    elegir(Number(item.dataset.acIdx));
+  });
+}
+
+function cerrarModalApp() {
+  const ov = document.getElementById('app-modal-overlay');
+  if (!ov) return;
+  ov.classList.add('hidden');
+  ov.setAttribute('aria-hidden', 'true');
+  ov.innerHTML = '';
+}
+
+function abrirModalApp(titulo, contenidoHtml) {
+  const ov = document.getElementById('app-modal-overlay');
+  if (!ov) return;
+  ov.innerHTML = `
+    <div class="modal-card" role="dialog" aria-modal="true">
+      <div class="modal-head">
+        <h3>${esc(titulo)}</h3>
+        <button type="button" class="hud-close" id="btn-modal-close" title="Cerrar">×</button>
+      </div>
+      <div class="modal-body">${contenidoHtml}</div>
+    </div>
+  `;
+  ov.classList.remove('hidden');
+  ov.setAttribute('aria-hidden', 'false');
+  document.getElementById('btn-modal-close')?.addEventListener('click', cerrarModalApp);
+  ov.onclick = (e) => {
+    if (e.target === ov) cerrarModalApp();
+  };
+}
+
+function abrirModalQrRuta(hitos, nombreRuta) {
+  let platActual = 'GOOGLE_MAPS';
+  const renderContenido = () => {
+    const url = generarUrlPlataforma(platActual, hitos, nombreRuta);
+    const qrSrc = `https://api.qrserver.com/v1/create-qr-code/?size=220x220&margin=6&data=${encodeURIComponent(url)}`;
+    abrirModalApp(
+      `Enviar ruta al móvil · ${nombreRuta}`,
+      `
+        <div class="tabs-inline" style="justify-content:center;">
+          <button type="button" class="btn sm ${platActual === 'GOOGLE_MAPS' ? 'active-tab' : ''}" data-qr-plat="GOOGLE_MAPS">Google Maps</button>
+          <button type="button" class="btn sm ${platActual === 'APPLE_MAPS' ? 'active-tab' : ''}" data-qr-plat="APPLE_MAPS">Apple Maps</button>
+          <button type="button" class="btn sm ${platActual === 'WAZE' ? 'active-tab' : ''}" data-qr-plat="WAZE">Waze</button>
+        </div>
+        <div class="qr-box">
+          <img src="${qrSrc}" alt="Código QR de navegación" />
+        </div>
+        <div style="font-size:11.5px;color:#94a3b8;text-align:center;margin-bottom:10px;">
+          Escanea con la cámara del móvil del conductor para abrir la ruta directamente en <strong>${esc(PLATAFORMAS_NAVEGACION[platActual]?.etiqueta || platActual)}</strong>.
+        </div>
+        <div class="btn-row">
+          <button type="button" class="btn sm" id="btn-qr-copiar" style="flex:1;">📋 Copiar enlace</button>
+          <a class="btn sm primary" href="${esc(url)}" target="_blank" rel="noopener noreferrer" style="flex:1;text-align:center;text-decoration:none;">Abrir enlace</a>
+        </div>
+        <div id="qr-copy-fb" style="margin-top:6px;"></div>
+      `
+    );
+    document.querySelectorAll('[data-qr-plat]').forEach((b) => {
+      b.addEventListener('click', () => {
+        platActual = b.dataset.qrPlat;
+        renderContenido();
+      });
+    });
+    document.getElementById('btn-qr-copiar')?.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(url);
+        const fb = document.getElementById('qr-copy-fb');
+        if (fb) fb.innerHTML = '<div class="alert ok" style="margin:0;">Enlace copiado al portapapeles.</div>';
+      } catch {}
+    });
+  };
+  renderContenido();
+}
+
+function comprimirImagenADataUrl(file, maxAncho = 900, calidad = 0.72) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('No se pudo leer el archivo de imagen.'));
+    reader.onload = () => {
+      const img = new Image();
+      img.onerror = () => reject(new Error('Formato de imagen no válido.'));
+      img.onload = () => {
+        const escala = img.width > maxAncho ? maxAncho / img.width : 1;
+        const w = Math.max(1, Math.round(img.width * escala));
+        const h = Math.max(1, Math.round(img.height * escala));
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(img, 0, 0, w, h);
+        resolve(canvas.toDataURL('image/jpeg', calidad));
+      };
+      img.src = reader.result;
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+async function actualizarCentroAlertas() {
+  const badge = document.getElementById('alertas-badge-count');
+  const panel = document.getElementById('centro-alertas-panel');
+  if (!badge || !panel || !sesionActual) return;
+
+  const alertas = [];
+  try {
+    // 1. Documentos caducados o próximos a caducar (ROJO / AMARILLO)
+    const docs = await db.consultar(
+      `SELECT d.tipo_documento, d.fecha_vencimiento, d.estado_semaforo, v.matricula
+       FROM documento d
+       LEFT JOIN vehiculo v ON v.id_vehiculo = d.id_vehiculo
+       WHERE d.activo = 1 AND d.estado_semaforo IN ('ROJO', 'AMARILLO')
+       ORDER BY d.fecha_vencimiento ASC LIMIT 8;`
+    );
+    for (const d of docs || []) {
+      alertas.push({
+        nivel: d.estado_semaforo === 'ROJO' ? 'ROJO' : 'AMARILLO',
+        icono: d.estado_semaforo === 'ROJO' ? '🚨' : '📄',
+        titulo: `${d.tipo_documento} · ${d.matricula || 'Flota'}`,
+        detalle: `Vence el ${d.fecha_vencimiento} (${d.estado_semaforo})`,
+        vista: 'documentos',
+      });
+    }
+
+    // 2. Mantenimiento preventivo / taller
+    const alertasTaller = await evaluarAlertasFlota(db);
+    for (const a of (alertasTaller?.alertas || []).slice(0, 6)) {
+      if (a.nivel === 'OK') continue;
+      alertas.push({
+        nivel: a.nivel === 'VENCIDO' ? 'ROJO' : a.nivel === 'URGENTE' ? 'NARANJA' : 'AMARILLO',
+        icono: '🔧',
+        titulo: `Taller · ${a.matricula || 'Vehículo'}`,
+        detalle: a.mensaje || a.motivo || 'Revisión preventiva pendiente',
+        vista: 'taller',
+      });
+    }
+
+    // 3. Discrepancias de consumo L/100 km
+    const disc = await auditarDiscrepanciasFlota(db);
+    for (const r of (disc?.resultados || [])) {
+      const n = r.evaluacion_global?.nivel;
+      if (n === 'ALERTA_CRITICA' || n === 'AVISO_SOBRECONSUMO') {
+        alertas.push({
+          nivel: n === 'ALERTA_CRITICA' ? 'ROJO' : 'AMARILLO',
+          icono: '⛽',
+          titulo: `Consumo ${r.matricula} (${r.evaluacion_global.desviacion_pct >= 0 ? '+' : ''}${r.evaluacion_global.desviacion_pct}%)`,
+          detalle: r.evaluacion_global.mensaje,
+          vista: 'combustible',
+        });
+      }
+    }
+
+    // 4. Alertas meteorológicas activas en la ruta actual (NARANJA / ROJO)
+    for (const c of ultimoAnalisisRuta?.clima2h || []) {
+      if (c.nivel_alerta === 'ROJO' || c.nivel_alerta === 'NARANJA') {
+        alertas.push({
+          nivel: c.nivel_alerta,
+          icono: c.icono || '⛈️',
+          titulo: `Clima en ruta (${c.horas}h) · ${c.nivel_alerta}`,
+          detalle: c.motivo_alerta || c.descripcion_alerta || 'Fenómeno meteorológico adverso',
+          vista: 'rutas',
+        });
+      }
+    }
+  } catch {}
+
+  if (alertas.length > 0) {
+    badge.textContent = String(alertas.length);
+    badge.classList.remove('hidden');
+  } else {
+    badge.classList.add('hidden');
+  }
+
+  panel.innerHTML = `
+    <div class="alerts-pop-head">
+      <strong>🔔 Centro de Alertas (${alertas.length})</strong>
+      <small style="color:#94a3b8;">Pulsa para ir al módulo</small>
+    </div>
+    ${
+      alertas.length > 0
+        ? alertas
+            .map(
+              (a) => `<div class="alert-pop-item ${esc(a.nivel)}" data-alert-vista="${esc(a.vista)}">
+                <span style="font-size:16px;line-height:1.1;">${esc(a.icono)}</span>
+                <div>
+                  <strong>${esc(a.titulo)}</strong>
+                  <small>${esc(a.detalle)}</small>
+                </div>
+              </div>`
+            )
+            .join('')
+        : '<div class="alert ok" style="margin:0;">Sin alertas activas en flota, clima ni combustible.</div>'
+    }
+  `;
+
+  panel.querySelectorAll('[data-alert-vista]').forEach((item) => {
+    item.addEventListener('click', async () => {
+      const target = item.dataset.alertVista;
+      panel.classList.add('hidden');
+      vistaActiva = target;
+      try { localStorage.setItem(STORAGE_VISTA_KEY, vistaActiva); } catch {}
+      renderSidebar();
+      await renderVistaActual();
+    });
+  });
+}
+
+// =====================================================================
+// VISTA OPCIÓN 2: MODO CABINA (ALTO CONTRASTE PARA CONDUCTOR)
+// =====================================================================
+async function renderVistaCabina(cont) {
+  const [rutas, vehiculos] = await Promise.all([
+    listarRutas(db),
+    listarVehiculos(db, { soloActivos: true }),
+  ]);
+
+  if (!ultimoAnalisisRuta && rutas[0]) {
+    const hitosInit = await listarHitosPorRuta(db, rutas[0].id_ruta);
+    const tortInit = calcularTortuosityRuta(hitosInit);
+    const osrmInit = await consultarRutaVialReal(hitosInit);
+    const durInit = osrmInit?.duracion_segundos || tortInit?.duracion_segundos || 0;
+    const paradasInit = calcularParadasTacografoEnMapa(hitosInit, osrmInit, durInit, rutas[0].fecha_salida);
+    ultimoAnalisisRuta = {
+      idRuta: rutas[0].id_ruta,
+      nombreRuta: rutas[0].nombre_ruta,
+      hitos: hitosInit,
+      tortuosity: tortInit,
+      osrm: osrmInit,
+      paradasTacografo: paradasInit,
+      clima2h: [],
+      fechaSalida: rutas[0].fecha_salida || new Date().toISOString(),
+    };
+  }
+
+  const analisis = ultimoAnalisisRuta;
+  const hitos = analisis?.hitos || [];
+  const nombreRuta = analisis?.nombreRuta || (hitos.length >= 2 ? `${hitos[0].poblacion} → ${hitos[hitos.length - 1].poblacion}` : 'Sin ruta activa');
+  const distKm = analisis?.osrm?.distancia_km || analisis?.tortuosity?.distancia_km || 0;
+  const veh = vehiculos.find((v) => Number(v.id_vehiculo) === Number(formRutaActual.idVehiculo)) || vehiculos[0];
+
+  // Objetivo de cuenta atrás hasta próxima pausa de tacógrafo (4h 30m)
+  const primeraPausa = analisis?.paradasTacografo?.[0] || null;
+  const targetPausaMs = primeraPausa?.inicio_utc
+    ? new Date(primeraPausa.inicio_utc).getTime()
+    : Date.now() + 4.5 * 3600 * 1000;
+
+  // Próxima alerta meteorológica o primer punto de clima
+  const climas = analisis?.clima2h || [];
+  const proxClima =
+    climas.find((c) => ['ROJO', 'NARANJA', 'AMARILLO'].includes(c.nivel_alerta)) || climas[0] || null;
+
+  // Gasolinera recomendada en ruta
+  const optFuel = ultimoResultadoCombustibleRuta?.estacionOptima || null;
+
+  cont.innerHTML = `
+    <div class="cabina-shell">
+      <div class="cabina-banner">
+        <div>
+          <h2>🚛 ${esc(nombreRuta)}</h2>
+          <p>${veh ? `${esc(veh.matricula)} (${esc(veh.marca)})` : 'Vehículo asignado'} · ${distKm ? `${Number(distKm).toFixed(0)} km` : 'Calcula ruta'} · <span id="cabina-reloj">${esc(formatearHoraLocalYUtc(new Date().toISOString()))}</span></p>
+        </div>
+        <span class="pill VERDE" style="font-size:13px;padding:6px 12px;">MODO CABINA ACTIVO</span>
+      </div>
+
+      <div class="cabina-grid">
+        <div class="cabina-card taco">
+          <div class="cabina-card-lbl">⏸️ Próxima pausa obligatoria (4h 30m)</div>
+          <div class="cabina-timer" id="cabina-taco-countdown">--:--:--</div>
+          <div class="cabina-sub">${
+            primeraPausa
+              ? `<strong>${esc(primeraPausa.titulo)}</strong> · Km aprox. ${primeraPausa.kmAprox} km`
+              : 'Reglamento CE 561/2006 · Descanso 45 min tras 4h 30m de conducción.'
+          }</div>
+        </div>
+
+        <div class="cabina-card clima">
+          <div class="cabina-card-lbl">🌦️ Próximo punto meteorológico</div>
+          ${
+            proxClima
+              ? `<div class="cabina-val-xl">${esc(proxClima.icono || obtenerIconoClima(proxClima))} ${Number(proxClima.temperatura).toFixed(0)} °C · ${esc(proxClima.nivel_alerta)}</div>
+                 <div class="cabina-sub">Tramo <strong>${proxClima.horas}h</strong> · Viento ${Number(proxClima.viento_kmh || 0).toFixed(0)} km/h · ${esc(proxClima.motivo_alerta || proxClima.descripcion_tiempo || 'Condiciones favorables')}</div>`
+              : `<div class="cabina-val-xl">☀️ Sin alertas</div>
+                 <div class="cabina-sub">Abre <strong>Rutas y Mapa</strong> para actualizar la predicción en corredor.</div>`
+          }
+        </div>
+
+        <div class="cabina-card fuel">
+          <div class="cabina-card-lbl">⛽ Gasolinera recomendada · ZentinelGas</div>
+          ${
+            optFuel
+              ? `<div class="cabina-val-xl">${Number(optFuel.precio_gasoleo_a).toFixed(3)} €/L</div>
+                 <div class="cabina-sub"><strong>${esc(optFuel.rotulo)}</strong> (${esc(optFuel.localidad || '')}) · Desvío ${Number(optFuel.desvio_km || 0).toFixed(1)} km · Neto <strong>${Number(optFuel.coste_neto).toFixed(2)} €</strong></div>`
+              : `<div class="cabina-val-xl">Sin escanear</div>
+                 <div class="cabina-sub">Pulsa «Buscar gasolinera óptima» en <strong>Rutas y Mapa</strong> para obtener la estación más económica del corredor.</div>`
+          }
+        </div>
+      </div>
+
+      <div class="cabina-actions">
+        <button type="button" class="cabina-btn-xl gmaps" id="cab-btn-gmaps">🗺️ Google Maps</button>
+        <button type="button" class="cabina-btn-xl waze" id="cab-btn-waze">🧭 Waze</button>
+        <button type="button" class="cabina-btn-xl fuel" id="cab-btn-fuel">⛽ Registrar Repostaje</button>
+        <button type="button" class="cabina-btn-xl exit" id="cab-btn-exit">↩️ Salir Modo Cabina</button>
+      </div>
+    </div>
+  `;
+
+  const actualizarRelojYCuentaAtras = () => {
+    const relojEl = document.getElementById('cabina-reloj');
+    if (relojEl) relojEl.textContent = formatearHoraLocalYUtc(new Date().toISOString());
+    const cdEl = document.getElementById('cabina-taco-countdown');
+    if (cdEl) {
+      const remSeg = Math.max(0, Math.floor((targetPausaMs - Date.now()) / 1000));
+      const hh = String(Math.floor(remSeg / 3600)).padStart(2, '0');
+      const mm = String(Math.floor((remSeg % 3600) / 60)).padStart(2, '0');
+      const ss = String(remSeg % 60).padStart(2, '0');
+      cdEl.textContent = `${hh}:${mm}:${ss}`;
+    }
+  };
+  actualizarRelojYCuentaAtras();
+  intervaloCabinaId = setInterval(actualizarRelojYCuentaAtras, 1000);
+
+  document.getElementById('cab-btn-gmaps')?.addEventListener('click', () => {
+    if (hitos.length >= 2) {
+      window.open(generarUrlPlataforma('GOOGLE_MAPS', hitos, nombreRuta), '_blank', 'noopener,noreferrer');
+    }
+  });
+  document.getElementById('cab-btn-waze')?.addEventListener('click', () => {
+    if (hitos.length >= 2) {
+      window.open(generarUrlPlataforma('WAZE', hitos, nombreRuta), '_blank', 'noopener,noreferrer');
+    }
+  });
+  document.getElementById('cab-btn-fuel')?.addEventListener('click', async () => {
+    if (optFuel) {
+      formRepostajePrefill = {
+        id_estacion: optFuel.id_estacion || null,
+        precio_litro: optFuel.precio_gasoleo_a,
+        litros: parametrosCombustibleRuta.litros,
+        id_ruta: analisis?.idRuta || null,
+        id_vehiculo: veh?.id_vehiculo || null,
+        estacion_rotulo: optFuel.rotulo,
+      };
+    }
+    vistaActiva = 'combustible';
+    renderSidebar();
+    await renderVistaActual();
+  });
+  document.getElementById('cab-btn-exit')?.addEventListener('click', async () => {
+    vistaActiva = vistaAntesDeCabina || 'rutas';
+    renderSidebar();
+    await renderVistaActual();
   });
 }
 
