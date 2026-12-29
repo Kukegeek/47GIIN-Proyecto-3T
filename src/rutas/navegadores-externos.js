@@ -108,12 +108,16 @@ export function generarContenidoGpx({
   paradasTacografo = [],
   geometria = null,
 } = {}) {
-  const puntosLinea =
-    Array.isArray(geometria) && geometria.length >= 2
-      ? geometria.map((pt) =>
-          Array.isArray(pt) ? { lat: Number(pt[0]), lon: Number(pt[1]) } : { lat: Number(pt.lat), lon: Number(pt.lon) }
-        )
-      : hitos.map((h) => ({ lat: Number(h.lat), lon: Number(h.lon) }));
+  let puntosLinea;
+  if (geometria && !Array.isArray(geometria) && Array.isArray(geometria.coordinates) && geometria.coordinates.length >= 2) {
+    puntosLinea = geometria.coordinates.map((pt) => ({ lat: Number(pt[1]), lon: Number(pt[0]) }));
+  } else if (Array.isArray(geometria) && geometria.length >= 2) {
+    puntosLinea = geometria.map((pt) =>
+      Array.isArray(pt) ? { lat: Number(pt[0]), lon: Number(pt[1]) } : { lat: Number(pt.lat), lon: Number(pt.lon) }
+    );
+  } else {
+    puntosLinea = hitos.map((h) => ({ lat: Number(h.lat), lon: Number(h.lon) }));
+  }
 
   const wpts = [];
   hitos.forEach((h, i) => {

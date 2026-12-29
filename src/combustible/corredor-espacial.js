@@ -242,7 +242,18 @@ export function filtrarEstacionesEnCorredor(
   }
 
   const t0 = performance.now();
-  const puntos = normalizarPolilineaCorredor(polilinea);
+  const puntosCrudos = normalizarPolilineaCorredor(polilinea);
+  // Si la polilínea OSRM tiene miles de vértices, submuestreamos de forma uniforme (~300 vértices, ~2-3 km)
+  // preservando siempre inicio y fin para mantener latencia < 25 ms sin perder precisión en el corredor.
+  let puntos = puntosCrudos;
+  if (puntosCrudos.length > 350) {
+    const paso = Math.ceil(puntosCrudos.length / 300);
+    puntos = [];
+    for (let i = 0; i < puntosCrudos.length; i += paso) puntos.push(puntosCrudos[i]);
+    if (puntos[puntos.length - 1] !== puntosCrudos[puntosCrudos.length - 1]) {
+      puntos.push(puntosCrudos[puntosCrudos.length - 1]);
+    }
+  }
   const bbox = calcularBoundingBoxPolilinea(puntos, radio);
   const acumulados = calcularAcumuladosPolilineaKm(puntos);
   const longitudTotal = acumulados[acumulados.length - 1] || 0;
