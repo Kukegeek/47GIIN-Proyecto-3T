@@ -98,6 +98,7 @@ let formRepostajePrefill = null;
 let subTabCombustible = 'tickets'; // 'tickets' | 'vehiculos' | 'conductores' | 'rutas'
 let filtroVehiculoCombustible = 'TODOS';
 let parametrosCombustibleRuta = { litros: 300, radioKm: 20, cadaHoras: 2, modoIntervalo: false, criterio: 'ahorro_real' };
+let intervaloClimaMin = 60; // Muestreo meteorológico en ruta: mín. 30 min, máx. 60 min (por defecto 1 h)
 let subTabRutas = 'planificador'; // 'planificador' | 'gasolineras' | 'hitos'
 let capasVisiblesMapa = { clima: true, gasolineras: true, tacografo: true };
 let filtrosServiciosFuel = {
@@ -128,6 +129,7 @@ let marcadoresPorClaveMapa = new Map();
 let hitosTimelineActual = [];
 let temaMapa = 'light'; // 'light' | 'dark'
 let cacheGeometriasOsrm = new Map();
+let cachePuntosClimaRuta = new Map(); // claveRuta -> Map<minutoConduccion, objetoClima>
 let ultimoAnalisisRuta = null; // { hitos, osrm, tortuosity, clima2h, paradasTacografo }
 let formRutaActual = {
   origen: '30001 Murcia',
@@ -1728,14 +1730,50 @@ function construirHitosDeRuta({
 }
 
 /**
- * Renderiza el HTML de la línea temporal de hitos de la ruta.
+ * Renderiza el HTML de la línea temporal de hitos de la ruta, destacando
+ * siempre las alertas meteorológicas activas en un resumen superior navegable.
  */
 function renderHitosDeRuta(eventos = []) {
   hitosTimelineActual = Array.isArray(eventos) ? eventos : [];
   if (!eventos || eventos.length === 0) {
     return '<div class="alert" style="margin:0;">Calcula o selecciona una ruta para ver sus hitos.</div>';
   }
+  const alertasClima = hitosTimelineActual
+    .map((ev, idx) => ({ ev, idx }))
+    .filter(({ ev }) => ev.tipo === 'clima' && ['AMARILLO', 'NARANJA', 'ROJO'].includes(ev.alerta));
+  const numRojo = alertasClima.filter(({ ev }) => ev.alerta === 'ROJO').length;
+  const numNaranja = alertasClima.filter(({ ev }) => ev.alerta === 'NARANJA').length;
+  const numAmarillo = alertasClima.filter(({ ev }) => ev.alerta === 'AMARILLO').length;
+  const esCritico = numRojo > 0 || numNaranja > 0;
+
+  const bannerAlertas =
+    alertasClima.length > 0
+      ? `<div class="weather-alerts-banner${esCritico ? ' has-critical' : ''}">
+          <strong>${esCritico ? '🚨' : '⚠️'} ${alertasClima.length} alerta(s) de clima en el recorrido</strong>
+          (${[
+            numRojo ? `${numRojo} roja${numRojo > 1 ? 's' : ''}` : '',
+            numNaranja ? `${numNaranja} naranja${numNaranja > 1 ? 's' : ''}` : '',
+            numAmarillo ? `${numAmarillo} amarilla${numAmarillo > 1 ? 's' : ''}` : '',
+          ]
+            .filter(Boolean)
+            .join(' · ')}) — pulsa para ir al mapa:
+          <div class="weather-alerts-chips">
+            ${alertasClima
+              .map(({ ev, idx }) => {
+                const limpio = String(ev.titulo || '')
+                  .replace(/^Clima\s*·\s*/i, '')
+                  .replace(/\s*en ruta\s*/i, ' ')
+                  .replace(/\((km\s*\d+)\)/i, '· $1')
+                  .trim();
+                return `<button type="button" class="wa-chip ${esc(ev.alerta)}" data-jump-alerta-idx="${idx}" title="${esc(ev.motivo || ev.titulo)}">${esc(ev.alerta === 'ROJO' ? '🚨' : '⚠️')} ${esc(ev.badge || ev.alerta)} · ${esc(limpio)}</button>`;
+              })
+              .join('')}
+          </div>
+        </div>`
+      : '';
+
   return `
+    ${bannerAlertas}
     <div class="route-timeline">
       ${eventos
         .map((ev, idx) => {
@@ -1746,6 +1784,12 @@ function renderHitosDeRuta(eventos = []) {
               : ev.tipo === 'tacografo'
                 ? 'AMARILLO'
                 : 'INFO';
+          const prefijoBadge =
+            ev.tipo === 'clima' && ev.alerta === 'ROJO'
+              ? '🚨 '
+              : ev.tipo === 'clima' && ['NARANJA', 'AMARILLO'].includes(ev.alerta)
+                ? '⚠️ '
+                : '';
           const tagsHtml =
             Array.isArray(ev.tags) && ev.tags.length > 0
               ? `<div class="rt-tags">${ev.tags.map((t) => `<span class="rt-tag">${esc(t)}</span>`).join('')}</div>`
@@ -1759,7 +1803,7 @@ function renderHitosDeRuta(eventos = []) {
             <div>
               <div class="rt-head">
                 <strong>${esc(ev.titulo)}</strong>
-                ${ev.badge ? `<span class="pill ${clasePill}">${esc(ev.badge)}</span>` : ''}
+                ${ev.badge ? `<span class="pill ${clasePill}">${prefijoBadge}${esc(ev.badge)}</span>` : ''}
               </div>
               <div class="rt-meta">${esc(ev.detalle)}</div>
               ${tagsHtml}
@@ -1801,36 +1845,101 @@ function formatearFechaHoraLocalYUtc(isoString) {
   return `${y}-${m}-${d} ${formatearHoraLocalYUtc(isoString)}`;
 }
 
-/**
- * Genera puntos de consulta meteorológica cada 2 horas de conducción a lo largo de la carretera real
- * (0h salida, 2h, 4h, 6h, ... y destino) y consulta el servicio meteorológico en paralelo.
- */
-async function consultarClimaCada2Horas(hitos, osrm, duracionConduccionSeg, fechaSalidaIso, { forzarRed = false } = {}) {
-  if (!Array.isArray(hitos) || hitos.length < 2) return [];
-  const durTotal = Math.max(3600, Number(duracionConduccionSeg || osrm?.duracion_segundos || 7200));
-  const salidaMs = new Date(fechaSalidaIso || Date.now()).getTime();
-  const pasoSeg = 2 * 3600; // cada 2 horas de conducción
+function etiquetaIntervaloClima(min = intervaloClimaMin) {
+  const m = Math.max(30, Math.min(60, Number(min) || 60));
+  return m === 60 ? '1 h' : `${m} min`;
+}
 
+function construirClaveRutaClima(hitos = [], fechaSalidaIso = '') {
+  const coords = (hitos || []).map((h) => `${Number(h.lat).toFixed(3)},${Number(h.lon).toFixed(3)}`).join('|');
+  const f = fechaSalidaIso ? new Date(fechaSalidaIso).toISOString().slice(0, 16) : '';
+  return `${coords}@${f}`;
+}
+
+function calcularMarcasClimaSeg(durTotalSeg, intervaloMin = intervaloClimaMin) {
+  const durTotal = Math.max(1800, Number(durTotalSeg || 7200));
+  const pasoMin = Math.max(30, Math.min(60, Number(intervaloMin) || 60));
+  const pasoSeg = pasoMin * 60;
   const marcasSeg = [0];
-  for (let s = pasoSeg; s < durTotal - 900; s += pasoSeg) {
+  for (let s = pasoSeg; s < durTotal - 600; s += pasoSeg) {
     marcasSeg.push(s);
   }
   marcasSeg.push(durTotal);
+  return marcasSeg;
+}
+
+function contarPuntosClimaFaltantes(hitos, osrm, duracionConduccionSeg, fechaSalidaIso, intervaloMin = intervaloClimaMin) {
+  const durTotal = Math.max(1800, Number(duracionConduccionSeg || osrm?.duracion_segundos || 7200));
+  const salidaIso = fechaSalidaIso || hitos?.[0]?.eta_estimada || new Date().toISOString();
+  const clave = construirClaveRutaClima(hitos, salidaIso);
+  const cache = cachePuntosClimaRuta.get(clave);
+  const marcas = calcularMarcasClimaSeg(durTotal, intervaloMin);
+  if (!cache) return marcas.length;
+  return marcas.filter((s) => !cache.has(Math.round(s / 60))).length;
+}
+
+/**
+ * Genera puntos de consulta meteorológica a lo largo de la carretera real OSRM
+ * (nunca línea recta) aprovechando la rejilla fina del Worker (0.08° ≈ 8,9 × 6,8 km).
+ * Reutiliza de forma incremental los puntos ya descargados para la misma ruta:
+ *   - Pasar a intervalos mayores (ej. 30 min → 1 h) es instantáneo (0 peticiones).
+ *   - Pasar a intervalos más finos (ej. 1 h → 30 min) solicita ÚNICAMENTE los puntos que faltan.
+ * Además alinea `eta_estimada` incluyendo las pausas obligatorias de tacógrafo CE 561/2006.
+ */
+async function consultarClimaCada2Horas(
+  hitos,
+  osrm,
+  duracionConduccionSeg,
+  fechaSalidaIso,
+  { forzarRed = false, intervaloMin = intervaloClimaMin } = {}
+) {
+  if (!Array.isArray(hitos) || hitos.length < 2) return [];
+  const durTotal = Math.max(1800, Number(duracionConduccionSeg || osrm?.duracion_segundos || 7200));
+  const salidaIso = fechaSalidaIso || hitos[0]?.eta_estimada || new Date().toISOString();
+  const salidaMs = new Date(salidaIso).getTime();
+
+  const claveRuta = construirClaveRutaClima(hitos, salidaIso);
+  if (forzarRed || !cachePuntosClimaRuta.has(claveRuta)) {
+    cachePuntosClimaRuta.set(claveRuta, new Map());
+  }
+  const cacheRuta = cachePuntosClimaRuta.get(claveRuta);
+
+  const planTaco = planificarTacografoRuta({
+    duracionConduccionSegundos: durTotal,
+    fechaSalida: salidaIso,
+    hitos,
+  });
+
+  const marcasSeg = calcularMarcasClimaSeg(durTotal, intervaloMin);
+
+  const fmtTiempo = (seg) => {
+    const min = Math.round(seg / 60);
+    if (min === 0) return '0h';
+    if (min % 60 === 0) return `${min / 60}h`;
+    const hh = Math.floor(min / 60);
+    const mm = min % 60;
+    return hh > 0 ? `${hh}h ${mm}m` : `${mm}m`;
+  };
 
   const puntosMuestra = marcasSeg.map((seg, idx) => {
     const fraccion = durTotal > 0 ? seg / durTotal : 0;
     const coord = interpolarEnPolilinea(osrm?.geometria, hitos, fraccion);
-    const horas = Number((seg / 3600).toFixed(1));
-    const etaIso = new Date(salidaMs + seg * 1000).toISOString();
+    const minKey = Math.round(seg / 60);
+    const horas = Number((seg / 3600).toFixed(2));
+    // Incluye pausas obligatorias de tacógrafo para pedir al Worker la hora REAL de paso
+    const etaIso = calcularInstanteConTacografo(planTaco, seg, salidaMs);
+    const tLabel = fmtTiempo(seg);
     const etiqueta =
       idx === 0
         ? `0h · ${hitos[0].poblacion || 'Origen'}`
         : idx === marcasSeg.length - 1
-          ? `${horas}h · ${hitos[hitos.length - 1].poblacion || 'Destino'}`
-          : `${horas}h en ruta (km ${Math.round((osrm?.distancia_km || 0) * fraccion)})`;
+          ? `${tLabel} · ${hitos[hitos.length - 1].poblacion || 'Destino'}`
+          : `${tLabel} en ruta (km ${Math.round((osrm?.distancia_km || 0) * fraccion)})`;
     return {
+      minKey,
       indice: idx,
       horas,
+      etiquetaCorta: tLabel,
       etiqueta,
       lat: coord.lat,
       lon: coord.lon,
@@ -1840,6 +1949,10 @@ async function consultarClimaCada2Horas(hitos, osrm, duracionConduccionSeg, fech
 
   const resultados = await Promise.all(
     puntosMuestra.map(async (p) => {
+      if (!forzarRed && cacheRuta.has(p.minKey)) {
+        const prev = cacheRuta.get(p.minKey);
+        return { ...prev, indice: p.indice, etiqueta: p.etiqueta, etiquetaCorta: p.etiquetaCorta };
+      }
       try {
         const res = await climaCliente.obtenerPrevisionPorHito(p, { forzarRed });
         const nivel = res.nivel_alerta || clasificarSeveridadSimple(res);
@@ -1870,6 +1983,7 @@ async function consultarClimaCada2Horas(hitos, osrm, duracionConduccionSeg, fech
         objetoClima.motivo_alerta = obtenerMotivoAlertaClima(objetoClima);
         objetoClima.descripcion_alerta =
           res.descripcion_alerta || objetoClima.motivo_alerta || descripcionNivel(nivel);
+        cacheRuta.set(p.minKey, objetoClima);
         return objetoClima;
       } catch {
         const nivel = p.lat > 40.8 ? 'AMARILLO' : 'VERDE';
@@ -1894,6 +2008,7 @@ async function consultarClimaCada2Horas(hitos, osrm, duracionConduccionSeg, fech
             nivel === 'AMARILLO' ? 'Precaución por frío/niebla en puerto' : 'Condiciones favorables',
         };
         fallbackClima.icono = obtenerIconoClima(fallbackClima);
+        cacheRuta.set(p.minKey, fallbackClima);
         return fallbackClima;
       }
     })
@@ -1920,6 +2035,34 @@ function descripcionNivel(nivel) {
   if (nivel === 'NARANJA') return 'Fenómeno adverso en tramo';
   if (nivel === 'AMARILLO') return 'Precaución meteorológica';
   return 'Condiciones favorables';
+}
+
+function pintarMarcadoresClimaEnMapa(puntosClima = []) {
+  if (!mapaLeafletInstancia || !grupoClimaMapa || !window.L) return;
+  const L = window.L;
+  grupoClimaMapa.clearLayers();
+  for (const [k] of [...marcadoresPorClaveMapa.entries()]) {
+    if (k.startsWith('clima-')) marcadoresPorClaveMapa.delete(k);
+  }
+
+  (puntosClima || []).forEach((c, idx) => {
+    const clave = `clima-${c.indice ?? idx}`;
+    const icono = c.icono || obtenerIconoClima(c);
+    const nivel = c.nivel_alerta || 'VERDE';
+    const prefijo = nivel === 'ROJO' ? '🚨 ' : nivel === 'NARANJA' || nivel === 'AMARILLO' ? '⚠️ ' : '';
+    const tTxt = c.etiquetaCorta || `${c.horas}h`;
+    const zIdx = nivel === 'ROJO' ? 500 : nivel === 'NARANJA' ? 420 : nivel === 'AMARILLO' ? 360 : 200;
+    const icon = L.divIcon({
+      className: 'tt-custom-icon',
+      html: `<div class="weather-2h-pin ${esc(nivel)}">${prefijo}${esc(icono)} ${esc(tTxt)} · ${Number(c.temperatura).toFixed(0)}°C</div>`,
+      iconSize: [0, 0],
+      iconAnchor: [-10, 11],
+    });
+    const m = L.marker([c.lat, c.lon], { icon, zIndexOffset: zIdx });
+    m.on('click', () => activarHitoDesdeMapa(clave));
+    grupoClimaMapa.addLayer(m);
+    marcadoresPorClaveMapa.set(clave, m);
+  });
 }
 
 async function montarYActualizarMapaReal({
@@ -1993,21 +2136,8 @@ async function montarYActualizarMapaReal({
   }));
   renderizadorCapasRuta.actualizarMarcadores('hitos', marcadoresHitos, { sinPopup: true });
 
-  // Marcadores de clima cada 2 horas de conducción en su coordenada EXACTA (desplazamiento en píxeles, sin deriva al hacer zoom)
-  (clima2h || []).forEach((c, idx) => {
-    const clave = `clima-${c.indice ?? idx}`;
-    const icono = c.icono || obtenerIconoClima(c);
-    const icon = L.divIcon({
-      className: 'tt-custom-icon',
-      html: `<div class="weather-2h-pin ${esc(c.nivel_alerta)}">${esc(icono)} ${c.horas}h · ${Number(c.temperatura).toFixed(0)}°C</div>`,
-      iconSize: [96, 22],
-      iconAnchor: [-10, 11],
-    });
-    const m = L.marker([c.lat, c.lon], { icon, zIndexOffset: 200 });
-    m.on('click', () => activarHitoDesdeMapa(clave));
-    grupoClimaMapa.addLayer(m);
-    marcadoresPorClaveMapa.set(clave, m);
-  });
+  // Marcadores de clima (destacando alertas AMARILLO/NARANJA/ROJO) en su coordenada EXACTA
+  pintarMarcadoresClimaEnMapa(clima2h);
 
   // Marcadores de paradas obligatorias de tacógrafo en su coordenada EXACTA (anclaje superior en píxeles)
   (paradasTacografo || []).forEach((p, idx) => {
@@ -2309,17 +2439,28 @@ async function renderVistaRutasClima(cont) {
           </div>
         </div>
 
-        <!-- SUB-PESTAÑA 3: HITOS DE RUTA Y CLIMA CADA 2H -->
+        <!-- SUB-PESTAÑA 3: HITOS DE RUTA Y CLIMA POR INTERVALO (30 MIN - 1 H) -->
         <div data-rutas-panel="hitos" class="${subTabRutas === 'hitos' ? '' : 'hidden'}" style="display:${subTabRutas === 'hitos' ? 'flex' : 'none'};flex-direction:column;gap:12px;">
           <div class="card">
             <h3><span>Hitos de la Ruta</span><span class="pill INFO" id="hitos-ruta-count">${hitosTimeline.length} hito(s)</span></h3>
+            <div class="weather-interval-bar" title="Rejilla fina del Cloudflare Weather Worker: 0.08° ≈ 8,9 × 6,8 km (~7 min en camión). Intervalo ajustable entre 30 min y 1 h.">
+              <span>Muestreo clima · rejilla Worker <code>0.08°</code> (≈ 8,9 × 6,8 km · ~7 min/celda):</span>
+              <div class="weather-interval-row">
+                <select id="clima-intervalo-min">
+                  <option value="60" ${intervaloClimaMin === 60 ? 'selected' : ''}>Cada 1 hora (≈80 km · por defecto)</option>
+                  <option value="45" ${intervaloClimaMin === 45 ? 'selected' : ''}>Cada 45 min (≈60 km · intermedio)</option>
+                  <option value="30" ${intervaloClimaMin === 30 ? 'selected' : ''}>Cada 30 min (≈40 km · alta precisión)</option>
+                </select>
+                <button type="button" class="btn sm primary" id="btn-recalcular-clima">Actualizar</button>
+              </div>
+            </div>
             <div id="taco-paradas-box">
               ${renderHitosDeRuta(hitosTimeline)}
             </div>
           </div>
 
           <div class="card">
-            <h3><span>Clima cada 2 h de Conducción</span><span class="pill VERDE">${clima2h.length} puntos</span></h3>
+            <h3><span id="clima-card-title">Clima cada ${esc(etiquetaIntervaloClima(intervaloClimaMin))} de Conducción</span><span class="pill VERDE" id="clima-puntos-count">${clima2h.length} puntos</span></h3>
             <div id="clima-resultados">
               ${renderTablaClima2h(clima2h)}
             </div>
@@ -2333,7 +2474,7 @@ async function renderVistaRutasClima(cont) {
           <span id="map-route-status">
             ${
               osrm
-                ? `Trazado real: <strong>${osrm.distancia_km} km</strong> · ${formatearDuracionTacografo(osrm.duracion_segundos)} · ${paradasTaco.length} parada(s) tacógrafo · clima cada 2 h`
+                ? `Trazado real: <strong>${osrm.distancia_km} km</strong> · ${formatearDuracionTacografo(osrm.duracion_segundos)} · ${paradasTaco.length} parada(s) tacógrafo · clima cada ${esc(etiquetaIntervaloClima(intervaloClimaMin))}`
                 : 'Mapa interactivo cargado'
             }
           </span>
@@ -2352,7 +2493,7 @@ async function renderVistaRutasClima(cont) {
             <span><strong style="color:#16a34a;">●</strong> Origen / Clima OK</span>
             <span><strong style="color:#2563eb;">●</strong> Parada</span>
             <span><strong style="color:#dc2626;">●</strong> Destino</span>
-            <span><strong style="color:#f59e0b;">●</strong> Alerta clima (cada 2h)</span>
+            <span><strong style="color:#f59e0b;">●</strong> Alerta clima (30m–1h)</span>
             <span><strong style="color:#7c3aed;">●</strong> Pausa tacógrafo (4,5h)</span>
           </div>
         </div>
@@ -2374,8 +2515,17 @@ async function renderVistaRutasClima(cont) {
       ultimoResultadoCombustibleRuta.estacionOptima?.codigo_miteco
     );
   } else if (ultimoResultadoCombustibleRuta?.ranking?.length) {
+    const longKmInit =
+      ultimoResultadoCombustibleRuta.estadisticasCorredor?.longitudPolilineaKm ||
+      ultimoAnalisisRuta?.osrm?.distancia_km ||
+      0;
     pintarEstacionesCombustibleEnMapa(
-      ultimoResultadoCombustibleRuta.ranking.slice(0, 12),
+      seleccionarMuestraDistribuidaEstaciones(
+        ultimoResultadoCombustibleRuta.ranking,
+        longKmInit,
+        10,
+        ultimoResultadoCombustibleRuta.criterio || 'ahorro_real'
+      ),
       ultimoResultadoCombustibleRuta.estacionOptima?.codigo_miteco
     );
   }
@@ -2555,7 +2705,10 @@ async function renderVistaRutasClima(cont) {
         ultimoResultadoCombustibleRuta.estacionOptima?.codigo_miteco
       );
     } else if (filtradas.length > 0) {
-      pintarEstacionesCombustibleEnMapa(filtradas.slice(0, 12), filtradas[0]?.codigo_miteco);
+      pintarEstacionesCombustibleEnMapa(
+        seleccionarMuestraDistribuidaEstaciones(filtradas, longPoliKm, 10, criterio),
+        filtradas[0]?.codigo_miteco
+      );
     } else {
       pintarEstacionesCombustibleEnMapa([], null);
     }
@@ -2795,45 +2948,87 @@ async function renderVistaRutasClima(cont) {
     });
   }
 
-  // Si entramos por primera vez, cargar clima cada 2h en segundo plano sin bloquear el mapa
+  // Helper para actualizar solo la capa de clima, hitos, tabla y campana sin recargar el mapa
+  const aplicarPuntosClimaEnUI = (ptsClima) => {
+    if (ultimoAnalisisRuta) ultimoAnalisisRuta.clima2h = ptsClima;
+    const box = document.getElementById('clima-resultados');
+    if (box) box.innerHTML = renderTablaClima2h(ptsClima);
+    const lblTit = document.getElementById('clima-card-title');
+    if (lblTit) lblTit.textContent = `Clima cada ${etiquetaIntervaloClima(intervaloClimaMin)} de Conducción`;
+    const lblCnt = document.getElementById('clima-puntos-count');
+    if (lblCnt) lblCnt.textContent = `${ptsClima.length} puntos`;
+    const statusMap = document.getElementById('map-route-status');
+    if (statusMap && ultimoAnalisisRuta?.osrm) {
+      statusMap.innerHTML = `Trazado real: <strong>${ultimoAnalisisRuta.osrm.distancia_km} km</strong> · ${formatearDuracionTacografo(ultimoAnalisisRuta.osrm.duracion_segundos)} · ${(ultimoAnalisisRuta.paradasTacografo || []).length} parada(s) tacógrafo · clima cada ${esc(etiquetaIntervaloClima(intervaloClimaMin))}`;
+    }
+    const durBaseAct = ultimoAnalisisRuta?.osrm?.duracion_segundos || ultimoAnalisisRuta?.tortuosity?.duracion_segundos || 0;
+    const hitosActualizados = construirHitosDeRuta({
+      hitos: ultimoAnalisisRuta?.hitos || hitosMapa,
+      paradasTacografo: ultimoAnalisisRuta?.paradasTacografo || paradasTaco,
+      clima2h: ptsClima,
+      osrm: ultimoAnalisisRuta?.osrm || osrm,
+      fechaSalidaIso: ultimoAnalisisRuta?.fechaSalida || hitosMapa[0]?.eta_estimada || new Date().toISOString(),
+      duracionConduccionSeg: durBaseAct,
+      distanciaKm: ultimoAnalisisRuta?.osrm?.distancia_km || ultimoAnalisisRuta?.tortuosity?.distancia_km || 0,
+    });
+    const tacoBoxBg = document.getElementById('taco-paradas-box');
+    if (tacoBoxBg) tacoBoxBg.innerHTML = renderHitosDeRuta(hitosActualizados);
+    const hitosCountBg = document.getElementById('hitos-ruta-count');
+    if (hitosCountBg) hitosCountBg.textContent = `${hitosActualizados.length} hito(s)`;
+    pintarMarcadoresClimaEnMapa(ptsClima);
+    actualizarCentroAlertas();
+  };
+
+  // Selector de intervalo de muestreo de clima (30 min - 1 hora, por defecto 1 h)
+  // Reutiliza puntos ya descargados; solo pide al Worker los que falten.
+  const refrescarClimaPorIntervalo = async (forzarRed = false) => {
+    const sel = document.getElementById('clima-intervalo-min');
+    const btn = document.getElementById('btn-recalcular-clima');
+    intervaloClimaMin = Math.max(30, Math.min(60, Number(sel?.value || intervaloClimaMin) || 60));
+    const hitosAct = ultimoAnalisisRuta?.hitos || hitosMapa;
+    if (!hitosAct || hitosAct.length < 2) return;
+    const osrmAct = ultimoAnalisisRuta?.osrm || osrm;
+    const durBase = osrmAct?.duracion_segundos || ultimoAnalisisRuta?.tortuosity?.duracion_segundos || 0;
+    const faltan = forzarRed
+      ? -1
+      : contarPuntosClimaFaltantes(hitosAct, osrmAct, durBase, ultimoAnalisisRuta?.fechaSalida, intervaloClimaMin);
+
+    if (faltan === 0) {
+      // Todos los puntos ya están cacheados -> filtrado instantáneo sin estado de carga ni red
+      const pts = await consultarClimaCada2Horas(hitosAct, osrmAct, durBase, ultimoAnalisisRuta?.fechaSalida, {
+        forzarRed: false,
+        intervaloMin: intervaloClimaMin,
+      });
+      aplicarPuntosClimaEnUI(pts);
+      return;
+    }
+
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = faltan > 0 ? `+${faltan} ptos...` : 'Actualizando...';
+    }
+    try {
+      const pts = await consultarClimaCada2Horas(hitosAct, osrmAct, durBase, ultimoAnalisisRuta?.fechaSalida, {
+        forzarRed,
+        intervaloMin: intervaloClimaMin,
+      });
+      aplicarPuntosClimaEnUI(pts);
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = 'Actualizar';
+      }
+    }
+  };
+  document.getElementById('clima-intervalo-min')?.addEventListener('change', () => refrescarClimaPorIntervalo(false));
+  document.getElementById('btn-recalcular-clima')?.addEventListener('click', () => refrescarClimaPorIntervalo(true));
+
+  // Si entramos por primera vez, cargar clima en segundo plano sin bloquear el mapa
   if (cargarClimaEnSegundoPlano && hitosMapa.length >= 2) {
     const durBase = osrm?.duracion_segundos || tort?.duracion_segundos || 0;
-    consultarClimaCada2Horas(hitosMapa, osrm, durBase, analisis?.fechaSalida).then((ptsClima) => {
+    consultarClimaCada2Horas(hitosMapa, osrm, durBase, analisis?.fechaSalida, { intervaloMin: intervaloClimaMin }).then((ptsClima) => {
       if (ultimoAnalisisRuta === analisis) {
-        analisis.clima2h = ptsClima;
-      }
-      const box = document.getElementById('clima-resultados');
-      if (box) box.innerHTML = renderTablaClima2h(ptsClima);
-      const hitosActualizados = construirHitosDeRuta({
-        hitos: hitosMapa,
-        paradasTacografo: paradasTaco,
-        clima2h: ptsClima,
-        osrm,
-        fechaSalidaIso: analisis?.fechaSalida || hitosMapa[0]?.eta_estimada || new Date().toISOString(),
-        duracionConduccionSeg: durBase,
-        distanciaKm: osrm?.distancia_km || tort?.distancia_km || 0,
-      });
-      const tacoBoxBg = document.getElementById('taco-paradas-box');
-      if (tacoBoxBg) tacoBoxBg.innerHTML = renderHitosDeRuta(hitosActualizados);
-      const hitosCountBg = document.getElementById('hitos-ruta-count');
-      if (hitosCountBg) hitosCountBg.textContent = `${hitosActualizados.length} hito(s)`;
-      if (mapaLeafletInstancia && grupoClimaMapa && window.L) {
-        const L = window.L;
-        ptsClima.forEach((c, idx) => {
-          const clave = `clima-${c.indice ?? idx}`;
-          const icono = c.icono || obtenerIconoClima(c);
-          const icon = L.divIcon({
-            className: 'tt-custom-icon',
-            html: `<div class="weather-2h-pin ${esc(c.nivel_alerta)}">${esc(icono)} ${c.horas}h · ${Number(c.temperatura).toFixed(0)}°C</div>`,
-            iconSize: [96, 22],
-            iconAnchor: [-10, 11],
-          });
-          const m = L.marker([c.lat, c.lon], { icon, zIndexOffset: 200 });
-          m.on('click', () => activarHitoDesdeMapa(clave));
-          grupoClimaMapa.addLayer(m);
-          marcadoresPorClaveMapa.set(clave, m);
-        });
-        actualizarCentroAlertas();
+        aplicarPuntosClimaEnUI(ptsClima);
       }
     });
   }
@@ -2851,10 +3046,24 @@ async function renderVistaRutasClima(cont) {
     }
   });
 
-  // Clic en cualquier hito de la ruta -> zoom en mapa + HUD del hito/clima
+  // Clic en cualquier hito de la ruta o chip de alerta meteorológica -> zoom en mapa + HUD
   const contHitosTimeline = document.getElementById('taco-paradas-box');
   if (contHitosTimeline) {
     contHitosTimeline.addEventListener('click', (e) => {
+      const chipAlerta = e.target.closest('[data-jump-alerta-idx]');
+      if (chipAlerta) {
+        const idx = Number(chipAlerta.dataset.jumpAlertaIdx);
+        const ev = hitosTimelineActual[idx];
+        if (!ev) return;
+        contHitosTimeline.querySelectorAll('.rt-item.is-active').forEach((el) => el.classList.remove('is-active'));
+        const card = contHitosTimeline.querySelector(`[data-hito-idx="${idx}"]`);
+        if (card) {
+          card.classList.add('is-active');
+          if (typeof card.scrollIntoView === 'function') card.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+        }
+        enfocarHitoEnMapa(ev);
+        return;
+      }
       const card = e.target.closest('[data-hito-idx]');
       if (!card) return;
       const idx = Number(card.dataset.hitoIdx);
@@ -3266,23 +3475,26 @@ async function ejecutarClimaParaRuta(idRuta, osrmPrevio = null) {
 }
 
 function renderTablaClima2h(puntosClima = []) {
+  const lblInt = etiquetaIntervaloClima(intervaloClimaMin);
   if (!puntosClima || puntosClima.length === 0) {
-    return '<div class="alert" style="margin:0;">Calcula una ruta para consultar la previsión meteorológica cada 2 horas de conducción.</div>';
+    return `<div class="alert" style="margin:0;">Calcula una ruta para consultar la previsión meteorológica cada ${esc(lblInt)} de conducción.</div>`;
   }
   return `
     <div class="table-wrap">
       <table class="tbl">
-        <thead><tr><th>Tramo (cada 2h)</th><th>Temp.</th><th>Viento</th><th>Alerta</th></tr></thead>
+        <thead><tr><th>Tramo (cada ${esc(lblInt)})</th><th>Temp.</th><th>Viento</th><th>Alerta</th></tr></thead>
         <tbody>
           ${puntosClima
-            .map(
-              (c, idx) => `<tr class="clima-row-clickable" data-clima-idx="${c.indice ?? idx}" title="Pulsa para hacer zoom y ver HUD en el mapa">
+            .map((c, idx) => {
+              const nivel = c.nivel_alerta || 'VERDE';
+              const pref = nivel === 'ROJO' ? '🚨 ' : nivel === 'NARANJA' || nivel === 'AMARILLO' ? '⚠️ ' : '';
+              return `<tr class="clima-row-clickable ${esc(nivel)}" data-clima-idx="${c.indice ?? idx}" title="Pulsa para hacer zoom y ver HUD en el mapa">
               <td><strong>${esc(c.icono || obtenerIconoClima(c))} ${esc(c.etiqueta)}</strong></td>
               <td>${Number(c.temperatura).toFixed(1)} °C</td>
               <td>${Number(c.viento_kmh).toFixed(0)} km/h</td>
-              <td><span class="pill ${esc(c.nivel_alerta)}" title="${esc(c.motivo_alerta || obtenerMotivoAlertaClima(c))}">${esc(c.nivel_alerta)}</span></td>
-            </tr>`
-            )
+              <td><span class="pill ${esc(nivel)}" title="${esc(c.motivo_alerta || obtenerMotivoAlertaClima(c))}">${pref}${esc(nivel)}</span></td>
+            </tr>`;
+            })
             .join('')}
         </tbody>
       </table>
@@ -3495,6 +3707,54 @@ function construirEventoHudEstacion(est, esOptima = false, tramo2h = null) {
   };
 }
 
+/**
+ * Cuando no hay intervalo horario activo, distribuye los pines del mapa de forma
+ * uniforme a lo largo de toda la ruta (incluyendo siempre la más barata absoluta)
+ * para evitar zonas vacías si las más baratas globales se concentran en pocas provincias.
+ */
+function seleccionarMuestraDistribuidaEstaciones(
+  ranking = [],
+  longitudRutaKm = 0,
+  numTramos = 10,
+  criterio = 'ahorro_real'
+) {
+  if (!Array.isArray(ranking) || ranking.length === 0) return [];
+  const maxKmEst = ranking.reduce((m, e) => Math.max(m, Number(e.km_ruta_aprox || 0)), 0);
+  const distTotal = Math.max(1, Number(longitudRutaKm || 0), maxKmEst);
+  const ancho = distTotal / Math.max(1, numTramos);
+  const seleccion = [];
+  const usadas = new Set();
+
+  // Siempre incluir la óptima global (#1 más barata absoluta)
+  const optima = ranking[0];
+  if (optima) {
+    seleccion.push(optima);
+    if (optima.codigo_miteco) usadas.add(optima.codigo_miteco);
+  }
+
+  for (let i = 0; i < numTramos; i++) {
+    const kMin = i * ancho;
+    const kMax = (i + 1) * ancho;
+    const candidatas = ranking.filter((est) => {
+      const k = Number(est.km_ruta_aprox);
+      return Number.isFinite(k) && k >= kMin && (i === numTramos - 1 ? k <= kMax + 1 : k < kMax);
+    });
+    if (candidatas.length === 0) continue;
+    candidatas.sort((a, b) =>
+      criterio === 'precio'
+        ? a.precio_gasoleo_a - b.precio_gasoleo_a || a.coste_neto - b.coste_neto
+        : a.coste_neto - b.coste_neto || a.precio_gasoleo_a - b.precio_gasoleo_a
+    );
+    const mejor = candidatas[0];
+    const key = mejor.codigo_miteco || `${mejor.lat},${mejor.lon}`;
+    if (!usadas.has(key)) {
+      usadas.add(key);
+      seleccion.push(mejor);
+    }
+  }
+  return seleccion;
+}
+
 function pintarEstacionesCombustibleEnMapa(items = [], codigoOptimaGlobal = null) {
   if (!mapaLeafletInstancia || !window.L) return;
   const L = window.L;
@@ -3522,9 +3782,9 @@ function pintarEstacionesCombustibleEnMapa(items = [], codigoOptimaGlobal = null
       className: 'tt-custom-icon',
       html: `<div class="fuel-pin${esOptima ? ' optima' : ''}">${esOptima ? '★ ' : ''}⛽ ${etiquetaHora}${Number(est.precio_gasoleo_a).toFixed(3)}€</div>`,
       iconSize: [0, 0],
-      iconAnchor: [118, 11],
+      iconAnchor: [0, 0],
     });
-    // Coordenada REAL exacta de la gasolinera (desplazamiento solo en píxeles a la izquierda para no tapar el clima ni alejarse al hacer zoom)
+    // Coordenada REAL exacta de la gasolinera; el CSS sitúa el pin justo a la izquierda de la ruta
     const m = L.marker([Number(est.lat), Number(est.lon)], { icon, zIndexOffset: esOptima ? 400 : 320 });
     m.on('click', () => enfocarHitoEnMapa(construirEventoHudEstacion(est, esOptima, esTramo ? item : null)));
     grupoEstacionesCombustibleMapa.addLayer(m);
@@ -5866,17 +6126,22 @@ async function actualizarCentroAlertas() {
       }
     }
 
-    // 4. Alertas meteorológicas activas en la ruta actual (NARANJA / ROJO)
-    for (const c of ultimoAnalisisRuta?.clima2h || []) {
-      if (c.nivel_alerta === 'ROJO' || c.nivel_alerta === 'NARANJA') {
-        alertas.push({
-          nivel: c.nivel_alerta,
-          icono: c.icono || '⛈️',
-          titulo: `Clima en ruta (${c.horas}h) · ${c.nivel_alerta}`,
-          detalle: c.motivo_alerta || c.descripcion_alerta || 'Fenómeno meteorológico adverso',
-          vista: 'rutas',
-        });
-      }
+    // 4. Alertas meteorológicas activas en la ruta actual (ROJO / NARANJA primero, después AMARILLO)
+    const climaAlertasOrden = [...(ultimoAnalisisRuta?.clima2h || [])]
+      .filter((c) => ['ROJO', 'NARANJA', 'AMARILLO'].includes(c.nivel_alerta))
+      .sort((a, b) => {
+        const peso = { ROJO: 0, NARANJA: 1, AMARILLO: 2 };
+        return (peso[a.nivel_alerta] ?? 9) - (peso[b.nivel_alerta] ?? 9);
+      })
+      .slice(0, 8);
+    for (const c of climaAlertasOrden) {
+      alertas.push({
+        nivel: c.nivel_alerta,
+        icono: c.nivel_alerta === 'ROJO' ? '🚨' : c.icono || '⚠️',
+        titulo: `Clima en ruta (${c.etiquetaCorta || `${c.horas}h`}) · ${c.nivel_alerta}`,
+        detalle: c.motivo_alerta || c.descripcion_alerta || 'Precaución meteorológica en tramo',
+        vista: 'rutas',
+      });
     }
   } catch {}
 
